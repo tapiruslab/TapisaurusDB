@@ -1,7 +1,7 @@
 # 🧩 TapisaurusDB Official Wire Protocol Compatibility Matrix
 
 > **Last Updated:** December 2026  
-> **Release Target:** TapisaurusDB v0.2.0 (`main` branch; latest tagged binary `v0.1.0`)  
+> **Release Target:** TapisaurusDB v0.2.0 (Production-Ready Server)  
 > **Engine Architecture:** Clean-Slate Safe Rust Kernel with Native Multi-Wire Decoders, Billion-Scale `TPSEG001` Hyper-Columnar Analytics, Binary `TPCSR001` GraphRAG & Raft Quorum Replication  
 
 ---

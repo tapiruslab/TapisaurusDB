@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.0] - 2026-12-01 — Production-Ready Server & Billion-Row Scale
+
+### Added
+- **Atomic WAL `WriteBatch` & OOM Guard (`tapisaurus-core/src/storage/engine.rs`)**: Single group-commit `StorageEngine::write_batch` (`TxnBegin` + ops + `TxnCommit`) wired into transactional commits, plus atomic RAII `QueryMemoryGovernor` (`TAPISAURUS_MAX_QUERY_MEMORY_BYTES`) preventing runaway analytical OOM crashes.
+- **Fail-Closed Production Security (`tapisaurus-server/src/api/middleware.rs`)**: `validate_production_security()` and fail-closed `cluster_auth_middleware` when `TAPISAURUS_ENV=production`.
+- **Billion-Scale Hyper-Columnar Engine (`TPSEG001`) & HTTP API (`tapisaurus-core/src/storage/hyper_columnar.rs`, `tapisaurus-server/src/api/hyper.rs`)**: Disk-spilling 65,536-row LZ4+CRC32 packed row-group segments, bounded LRU RAM cache, cold restart recovery (`open_or_create`), 8-lane unrolled SIMD kernels, O(1) Zone-Map pruning & metadata bypass, multi-core `std::thread::scope` execution, and REST endpoints (`GET /v1/hyper`, `GET /v1/hyper/{table}/stats`, `POST /v1/hyper/{table}/ingest`, `POST /v1/hyper/{table}/aggregate`, `POST /v1/hyper/{table}/group-by`, `DELETE /v1/hyper/{table}`).
+- **SQL `WITH` / `WITH RECURSIVE` CTEs & `OVER(...)` Window Functions (`tapisaurus-query/src/cte_window.rs`)**: Chained and recursive fixed-point CTEs plus `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `SUM()`, `AVG()`, `COUNT()`, `MIN()`, `MAX()`, `LAG()`, and `LEAD()` with `OVER (PARTITION BY ... ORDER BY ...)`.
+- **Native Binary CSR Graph (`TPCSR001`) & Live `POST /v1/graph/rag` (`tapisaurus-graph/src/csr.rs`, `tapisaurus-server/src/api/graph.rs`)**: Zero-JSON-overhead integer CSR adjacency, fast k-hop BFS, PageRank, CRC32-verified binary persistence, and single-call hybrid HNSW + CSR GraphRAG endpoint.
+- **Raft Quorum Writes & Transparent Follower-to-Leader Forwarding (`tapisaurus-server/src/api/cluster.rs`, `collections.rs`)**: Majority quorum replication on multi-node clusters and transparent HTTP write forwarding from Followers to the active Raft Leader.
+- **Embedded Tapirus Studio Workbench (`/studio/`) & TapirSync Table Sync (`tapisaurus-server/src/api/studio.rs`, `tapirsync.rs`)**: Full visual database workbench served directly from `tapisaurus serve` with bidirectional `POST /v1/tapirsync/sync-tables`.
+- **Clock-Pro Out-of-Core RAM Cap Env Wiring (`tapisaurus-core/src/document/collection.rs`)**: Configurable `TAPISAURUS_MAX_MEMORY_DOCUMENTS` for bounded-RAM disk-first collections.
+
+---
+
 ## [Unreleased]
 
 ### 🏛️ Production Audit Hardening (Billion-Dollar Tier Readiness)
