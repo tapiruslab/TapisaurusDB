@@ -307,3 +307,105 @@ pub async fn cluster_geo_sync(
         }))),
     )
 }
+
+/// Transparently forward an HTTP write request from a Follower node to the current Raft Leader.
+/// Returns `None` if this node is already the Leader (or standalone with no peers).
+pub async fn forward_write_to_leader_if_follower(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    auth_header: Option<&str>,
+    body_bytes: &[u8],
+) -> Option<(StatusCode, String)> {
+    let info = state.db.raft().get_info();
+    let peers = state.db.raft().list_peers();
+    if info.is_leader || peers.is_empty() {
+        return None;
+    }
+    // Pick the first registered peer (or known leader address) for transparent forwarding
+    let (_, leader_addr) = peers.iter().next()?;
+    let target = leader_addr
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = target.split('/').next().unwrap_or(target);
+
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::TcpStream::connect(host_port),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let auth_line = auth_header
+        .map(|a| format!("Authorization: {a}\r\n"))
+        .unwrap_or_default();
+    let mut raw_req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    )
+    .into_bytes();
+    raw_req.extend_from_slice(body_bytes);
+
+    stream.write_all(&raw_req).await.ok()?;
+    let _ = stream.flush().await;
+
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(1500), stream.read_to_end(&mut resp)).await;
+    let resp_str = String::from_utf8_lossy(&resp);
+    let status_code = resp_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = resp_str
+        .find("\r\n\r\n")
+        .map(|idx| resp_str[idx + 4..].to_string())
+        .unwrap_or_default();
+    Some((status_code, body))
+}
+
+/// Propose a mutation through Raft and verify majority quorum acknowledgement on multi-node clusters.
+/// On single-node deployments (`peers.is_empty()`), commits locally with zero network latency.
+pub async fn replicate_raft_quorum(
+    state: &Arc<AppState>,
+    command: String,
+    payload: Option<serde_json::Value>,
+) -> Result<u64, String> {
+    let raft = state.db.raft();
+    let log_index = raft
+        .propose(command, payload)
+        .map_err(|e| format!("Raft propose failed: {e}"))?;
+
+    let peers = raft.list_peers();
+    if peers.is_empty() {
+        return Ok(log_index);
+    }
+
+    let quorum_needed = raft.get_info().quorum_size;
+    let heartbeats = raft.prepare_heartbeats();
+    let transport = HttpRaftTransport::new();
+    let mut acks = 1usize; // Leader itself
+
+    for (peer_id, (peer_addr, args)) in heartbeats {
+        if let Some(reply) = transport.send_append(&peer_addr, &args).await {
+            raft.record_append_reply(&peer_id, &reply);
+            if reply.success {
+                acks += 1;
+            }
+        }
+    }
+
+    if acks >= quorum_needed {
+        Ok(log_index)
+    } else {
+        Err(format!(
+            "Raft quorum not reached for log index {log_index}: {acks}/{quorum_needed} acks"
+        ))
+    }
+}

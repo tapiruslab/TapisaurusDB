@@ -40,6 +40,8 @@ pub struct DatabaseContext {
     ivf_emeans_indexes:
         DashMap<String, Arc<parking_lot::RwLock<tapisaurus_vector::IvfEmeansIndex>>>,
     htap_tables: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HtapColumnarTable>>>,
+    hyper_tables: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HyperColumnarTable>>>,
+    query_memory_governor: Arc<tapisaurus_core::QueryMemoryGovernor>,
     deterministic_sequencer: Arc<tapisaurus_core::DeterministicSequencer>,
     graph_store: Arc<parking_lot::RwLock<tapisaurus_graph::GraphStore>>,
     semantic_cache: Arc<tapisaurus_graph::SemanticCache>,
@@ -73,6 +75,8 @@ impl Default for DatabaseContext {
             diskann_indexes: DashMap::new(),
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
+            hyper_tables: DashMap::new(),
+            query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
             semantic_cache: Arc::new(tapisaurus_graph::SemanticCache::default()),
@@ -114,6 +118,8 @@ impl DatabaseContext {
             diskann_indexes: DashMap::new(),
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
+            hyper_tables: DashMap::new(),
+            query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
             semantic_cache: Arc::new(tapisaurus_graph::SemanticCache::default()),
@@ -152,6 +158,8 @@ impl DatabaseContext {
             diskann_indexes: DashMap::new(),
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
+            hyper_tables: DashMap::new(),
+            query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
             semantic_cache: Arc::new(tapisaurus_graph::SemanticCache::default()),
@@ -189,6 +197,8 @@ impl DatabaseContext {
             diskann_indexes: DashMap::new(),
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
+            hyper_tables: DashMap::new(),
+            query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
             semantic_cache: Arc::new(tapisaurus_graph::SemanticCache::default()),
@@ -227,6 +237,8 @@ impl DatabaseContext {
             diskann_indexes: DashMap::new(),
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
+            hyper_tables: DashMap::new(),
+            query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
             semantic_cache: Arc::new(tapisaurus_graph::SemanticCache::default()),
@@ -717,6 +729,73 @@ impl DatabaseContext {
         &self,
     ) -> &DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HtapColumnarTable>>> {
         &self.htap_tables
+    }
+
+    /// Access billion-scale `HyperColumnarTable` (`TPSEG001`) analytical tables
+    pub fn hyper_tables(
+        &self,
+    ) -> &DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HyperColumnarTable>>> {
+        &self.hyper_tables
+    }
+
+    /// Access the RAII query memory governor preventing OOM on massive analytical requests
+    pub fn query_memory_governor(&self) -> Arc<tapisaurus_core::QueryMemoryGovernor> {
+        self.query_memory_governor.clone()
+    }
+
+    /// Get or create a disk-spilling `HyperColumnarTable` (`TPSEG001`) for billion-scale analytics.
+    pub fn get_or_create_hyper_table(
+        &self,
+        name: &str,
+    ) -> Result<Arc<parking_lot::RwLock<tapisaurus_core::HyperColumnarTable>>, String> {
+        if let Some(existing) = self.hyper_tables.get(name) {
+            return Ok(existing.clone());
+        }
+        let sanitized: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if sanitized.is_empty() {
+            return Err("Invalid HyperColumnar table name".to_string());
+        }
+        let spill_dir = self
+            .storage
+            .as_ref()
+            .map(|s| s.data_dir().join("hyper").join(&sanitized));
+        let max_resident = std::env::var("TAPISAURUS_HYPER_MAX_RESIDENT_SEGMENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
+        let table = tapisaurus_core::HyperColumnarTable::open_or_create(
+            name,
+            spill_dir,
+            max_resident,
+        )?;
+        let arc = Arc::new(parking_lot::RwLock::new(table));
+        let entry = self
+            .hyper_tables
+            .entry(name.to_string())
+            .or_insert_with(|| arc.clone());
+        Ok(entry.clone())
+    }
+
+    /// Drop a `HyperColumnarTable` and remove any persisted `TPSEG001` segment directory.
+    pub fn drop_hyper_table(&self, name: &str) -> bool {
+        if let Some((_, tbl)) = self.hyper_tables.remove(name) {
+            let spill = tbl.read().spill_dir().cloned();
+            if let Some(dir) = spill {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Access the Calvin-style deterministic multi-shard transaction sequencer
@@ -2837,6 +2916,16 @@ impl DatabaseContext {
 
                 Ok(QueryResult::Documents(distinct_docs))
             }
+            Statement::WithCte {
+                recursive,
+                ctes,
+                main_query,
+            } => crate::cte_window::execute_with_cte(self, recursive, ctes, *main_query),
+            Statement::WindowQuery {
+                base,
+                windows,
+                select_cols,
+            } => crate::cte_window::execute_window_query(self, *base, windows, select_cols),
             Statement::Set { key, value } => Ok(QueryResult::Success(format!(
                 "SET {key} = '{value}' acknowledged"
             ))),

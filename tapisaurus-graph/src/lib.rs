@@ -7,6 +7,7 @@
 
 pub mod algorithms;
 pub mod cache;
+pub mod csr;
 pub mod graph;
 pub mod index;
 pub mod persistence;
@@ -18,6 +19,7 @@ pub use algorithms::{
     weakly_connected_components, DegreeCentrality, ShortestPathResult,
 };
 pub use cache::{cosine_similarity, SemanticCache, SemanticCacheEntry, SemanticCacheHit};
+pub use csr::{CsrGraph, CSR_BINARY_MAGIC};
 pub use graph::{Direction, Edge, GraphRagContext, GraphStore, PathStep, Vertex};
 pub use index::GraphIndex;
 pub use persistence::{load_snapshot, save_snapshot, GRAPH_SNAPSHOT_MAGIC};

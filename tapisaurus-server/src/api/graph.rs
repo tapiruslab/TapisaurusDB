@@ -226,3 +226,100 @@ pub async fn graph_stats(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "edges": graph.edge_count(),
     })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct GraphRagRequest {
+    pub index_name: String,
+    pub query_vector: Vec<f32>,
+    pub top_seeds: Option<usize>,
+    pub max_hops: Option<usize>,
+    pub relation: Option<String>,
+    pub alpha: Option<f32>,
+}
+
+/// POST /v1/graph/rag — Single-pass Vector-Seeded CSR GraphRAG retrieval.
+/// Combines HNSW nearest-neighbor seed search with binary CSR k-hop BFS traversal
+/// and hybrid similarity + topology scoring in one zero-network roundtrip.
+pub async fn graph_rag_query(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<GraphRagRequest>,
+) -> impl IntoResponse {
+    let top_seeds = payload.top_seeds.unwrap_or(3).max(1);
+    let max_hops = payload.max_hops.unwrap_or(2);
+    let alpha = payload.alpha.unwrap_or(0.65).clamp(0.0, 1.0);
+
+    let seeds = match state.db.vector_indexes().get(&payload.index_name) {
+        Some(idx_lock) => idx_lock.read().search(&payload.query_vector, top_seeds),
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::err(format!(
+                    "Vector index '{}' not found",
+                    payload.index_name
+                ))),
+            );
+        }
+    };
+
+    let store = state.db.graph_store();
+    let graph = store.read();
+    let csr = tapisaurus_graph::CsrGraph::from_graph_store(&graph);
+
+    let mut best_scores: std::collections::HashMap<String, (f32, usize, f32)> =
+        std::collections::HashMap::new();
+
+    for seed in &seeds {
+        let seed_sim = (1.0 - seed.distance).clamp(0.0, 1.0);
+        let hops = csr.k_hop_bfs_fast(&seed.id, max_hops, payload.relation.as_deref());
+        for (vid, depth) in hops {
+            let topo_score = 1.0 / (1.0 + depth as f32);
+            let hybrid = alpha * seed_sim + (1.0 - alpha) * topo_score;
+            best_scores
+                .entry(vid)
+                .and_modify(|e| {
+                    if hybrid > e.2 {
+                        *e = (seed_sim, depth, hybrid);
+                    }
+                })
+                .or_insert((seed_sim, depth, hybrid));
+        }
+    }
+
+    let mut ranked: Vec<(String, f32, usize, f32)> = best_scores
+        .into_iter()
+        .map(|(id, (sim, depth, hybrid))| (id, sim, depth, hybrid))
+        .collect();
+    ranked.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut markdown = String::from("### Verified Knowledge GraphRAG Context\n");
+    let mut nodes_json = Vec::with_capacity(ranked.len());
+    for (id, seed_sim, hop_distance, hybrid_score) in &ranked {
+        if let Some(v) = graph.get_vertex(id) {
+            let props = serde_json::to_value(&v.properties).unwrap_or(serde_json::Value::Null);
+            markdown.push_str(&format!(
+                "- **{}** (`{}`) [hop={}, score={:.3}] — {}\n",
+                v.label, v.id, hop_distance, hybrid_score, props
+            ));
+            nodes_json.push(serde_json::json!({
+                "id": v.id,
+                "label": v.label,
+                "properties": props,
+                "seed_similarity": seed_sim,
+                "hop_distance": hop_distance,
+                "hybrid_score": hybrid_score,
+            }));
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(serde_json::json!({
+            "index_name": payload.index_name,
+            "csr_nodes": csr.node_count(),
+            "csr_edges": csr.edge_count(),
+            "seed_count": seeds.len(),
+            "nodes": nodes_json,
+            "prompt_context": markdown,
+        }))),
+    )
+}

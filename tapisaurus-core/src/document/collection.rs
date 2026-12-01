@@ -40,13 +40,17 @@ pub struct CollectionConfig {
 
 impl Default for CollectionConfig {
     fn default() -> Self {
+        let max_memory_documents = std::env::var("TAPISAURUS_MAX_MEMORY_DOCUMENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
         Self {
             name: String::new(),
             max_document_size: crate::MAX_DOCUMENT_SIZE,
             schema_validation: false,
             schema: None,
             auto_generate_id: true,
-            max_memory_documents: None,
+            max_memory_documents,
         }
     }
 }

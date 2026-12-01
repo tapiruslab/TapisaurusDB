@@ -91,6 +91,26 @@ pub async fn insert_document(
             }
         });
 
+    // Transparent Follower -> Leader write forwarding on multi-node Raft clusters
+    if !state.db.raft().get_info().is_leader && !state.db.raft().list_peers().is_empty() {
+        let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+        if let Ok(body_bytes) = serde_json::to_vec(&doc_val) {
+            if let Some((status, body_str)) = super::cluster::forward_write_to_leader_if_follower(
+                &state,
+                "POST",
+                &format!("/v1/collections/{name}/documents"),
+                auth_hdr,
+                &body_bytes,
+            )
+            .await
+            {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body_str).unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
+                return (status, Json(ApiResponse::ok(parsed)));
+            }
+        }
+    }
+
     let actual_doc_val = if let Some(inner) = doc_val.get("document").cloned() {
         if inner.is_object() {
             inner
@@ -156,7 +176,12 @@ pub async fn insert_document(
     match col.insert(doc) {
         Ok(id) => {
             let doc_val = serde_json::to_value(&doc_clone).ok();
-            let _ = state.db.raft().propose(format!("INSERT {name}"), doc_val);
+            let _ = super::cluster::replicate_raft_quorum(
+                &state,
+                format!("INSERT {name}"),
+                doc_val,
+            )
+            .await;
             state
                 .db
                 .change_stream_bus()
@@ -267,8 +292,29 @@ pub async fn delete_document(
 pub async fn update_document_put(
     State(state): State<Arc<AppState>>,
     Path((name, id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(doc_val): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // Transparent Follower -> Leader write forwarding on multi-node Raft clusters
+    if !state.db.raft().get_info().is_leader && !state.db.raft().list_peers().is_empty() {
+        let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+        if let Ok(body_bytes) = serde_json::to_vec(&doc_val) {
+            if let Some((status, body_str)) = super::cluster::forward_write_to_leader_if_follower(
+                &state,
+                "PUT",
+                &format!("/v1/collections/{name}/documents/{id}"),
+                auth_hdr,
+                &body_bytes,
+            )
+            .await
+            {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body_str).unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
+                return (status, Json(ApiResponse::ok(parsed)));
+            }
+        }
+    }
+
     let actual_doc_val = if let Some(inner) = doc_val.get("document").cloned() {
         if inner.is_object() {
             inner
@@ -642,26 +688,26 @@ pub async fn transaction_commit(
             Ok(()) => {
                 let writes = txn.write_buffer().clone();
 
-                // 3. Validation succeeded: persist staged writes to durable disk storage
+                // 3. Validation succeeded: persist all staged writes atomically via WAL WriteBatch
                 if let Some(storage) = state.db.storage() {
-                    for (key, write) in &writes {
-                        let res = match write {
+                    let batch_ops: Vec<tapisaurus_core::WriteBatchOp> = writes
+                        .iter()
+                        .map(|(key, write)| match write {
                             tapisaurus_core::transaction::mvcc::TxnWrite::Put(val) => {
-                                storage.put(key, val.as_slice())
+                                tapisaurus_core::WriteBatchOp::Put(key.clone(), val.clone())
                             }
                             tapisaurus_core::transaction::mvcc::TxnWrite::Delete => {
-                                storage.delete(key)
+                                tapisaurus_core::WriteBatchOp::Delete(key.clone())
                             }
-                        };
-                        if let Err(e) = res {
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(ApiResponse::err(format!(
-                                    "Transaction commit failed to persist write for key '{}': {e}",
-                                    String::from_utf8_lossy(key)
-                                ))),
-                            );
-                        }
+                        })
+                        .collect();
+                    if let Err(e) = storage.write_batch(&batch_ops) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ApiResponse::err(format!(
+                                "Atomic transaction WriteBatch failed: {e}"
+                            ))),
+                        );
                     }
                 }
 

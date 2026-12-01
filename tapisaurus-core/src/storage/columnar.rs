@@ -763,6 +763,47 @@ impl HtapColumnarTable {
                 }
             }
             scanned += 1;
+            // Fast path: hoist column slice lookups ONCE per stripe instead of per-row HashMap hashing
+            if !self.has_shadowed_stripe_rows {
+                if let (Some(p_col), Some(t_col)) = (
+                    stripe.batch.columns.get(pred_col),
+                    stripe.batch.columns.get(target_col),
+                ) {
+                    match (p_col, t_col) {
+                        (ColumnData::Float64(pv), ColumnData::Float64(tv)) => {
+                            for i in 0..pv.len().min(tv.len()) {
+                                if let (Some(p), Some(t)) = (pv[i], tv[i]) {
+                                    if ColumnZoneMap::matches_row(op, p, threshold) {
+                                        sum += t;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        (ColumnData::Int64(pv), ColumnData::Float64(tv)) => {
+                            for i in 0..pv.len().min(tv.len()) {
+                                if let (Some(p), Some(t)) = (pv[i], tv[i]) {
+                                    if ColumnZoneMap::matches_row(op, p as f64, threshold) {
+                                        sum += t;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        (ColumnData::Int64(pv), ColumnData::Int64(tv)) => {
+                            for i in 0..pv.len().min(tv.len()) {
+                                if let (Some(p), Some(t)) = (pv[i], tv[i]) {
+                                    if ColumnZoneMap::matches_row(op, p as f64, threshold) {
+                                        sum += t as f64;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let row_count = stripe.batch.row_count;
             for r in 0..row_count {
                 if !self.is_stripe_row_active(stripe, r) {

@@ -155,9 +155,16 @@ pub fn parse_query(input: &str) -> Result<Statement, String> {
         return Ok(Statement::Set { key, value });
     }
 
-    // 8. SQL / TapisaurusQL format: SELECT / INSERT / DELETE / COUNT
+    // 8. SQL / TapisaurusQL format: WITH CTE / SELECT (incl. Window OVER) / INSERT / DELETE / COUNT
+
+    if upper.starts_with("WITH ") || upper.starts_with("WITH\t") || upper.starts_with("WITH\n") {
+        return crate::cte_window::parse_with_cte(trimmed);
+    }
 
     if upper.starts_with("SELECT") || upper.starts_with("FIND") {
+        if upper.starts_with("SELECT") && crate::cte_window::has_window_function(trimmed) {
+            return crate::cte_window::parse_window_select(trimmed);
+        }
         return parse_select_query(trimmed);
     }
 

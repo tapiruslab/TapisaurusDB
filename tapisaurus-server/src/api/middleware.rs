@@ -234,12 +234,46 @@ pub async fn rbac_admin_middleware(req: Request<Body>, next: Next) -> Result<Res
     Err(StatusCode::UNAUTHORIZED)
 }
 
+/// Fail-closed production security validation.
+/// When `TAPISAURUS_ENV=production`, refuses startup if cluster or JWT secrets are unset or weak.
+pub fn validate_production_security() -> Result<(), String> {
+    let is_prod = std::env::var("TAPISAURUS_ENV")
+        .map(|v| v.eq_ignore_ascii_case("production") || v.eq_ignore_ascii_case("prod"))
+        .unwrap_or(false);
+    if !is_prod {
+        return Ok(());
+    }
+    let cluster_token = std::env::var("TAPISAURUS_CLUSTER_TOKEN").unwrap_or_default();
+    if cluster_token.len() < 16 || cluster_token == "tapisaurus-cluster-secret" {
+        return Err(
+            "Production startup blocked: TAPISAURUS_CLUSTER_TOKEN must be >= 16 chars and non-default"
+                .to_string(),
+        );
+    }
+    let jwt_secret = std::env::var("TAPISAURUS_JWT_SECRET").unwrap_or_default();
+    if jwt_secret.len() < 32 {
+        return Err(
+            "Production startup blocked: TAPISAURUS_JWT_SECRET must be >= 32 chars".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn cluster_auth_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let expected = std::env::var("TAPISAURUS_CLUSTER_TOKEN")
-        .unwrap_or_else(|_| "tapisaurus-cluster-secret".to_string());
+    let is_prod = std::env::var("TAPISAURUS_ENV")
+        .map(|v| v.eq_ignore_ascii_case("production") || v.eq_ignore_ascii_case("prod"))
+        .unwrap_or(false);
+    let expected = match std::env::var("TAPISAURUS_CLUSTER_TOKEN") {
+        Ok(tok) if !tok.is_empty() => tok,
+        _ if is_prod => {
+            warn!("[Security] Rejecting cluster RPC in production: TAPISAURUS_CLUSTER_TOKEN unset");
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        _ => "tapisaurus-cluster-secret".to_string(),
+    };
     if let Some(auth_value) = req.headers().get(header::AUTHORIZATION) {
         if let Ok(auth_str) = auth_value.to_str() {
             if auth_str.starts_with("Bearer ") && auth_str.trim_start_matches("Bearer ") == expected

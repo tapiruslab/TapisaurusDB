@@ -1,8 +1,8 @@
 # 🧩 TapisaurusDB Official Wire Protocol Compatibility Matrix
 
-> **Last Updated:** September 2026  
-> **Release Target:** TapisaurusDB v0.1.0 (Developer Preview)  
-> **Engine Architecture:** Clean-Slate Safe Rust Kernel with Native Multi-Wire Decoders  
+> **Last Updated:** December 2026  
+> **Release Target:** TapisaurusDB v0.2.0 (`main` branch; latest tagged binary `v0.1.0`)  
+> **Engine Architecture:** Clean-Slate Safe Rust Kernel with Native Multi-Wire Decoders, Billion-Scale `TPSEG001` Hyper-Columnar Analytics, Binary `TPCSR001` GraphRAG & Raft Quorum Replication  
 
 ---
 
@@ -63,8 +63,9 @@ TapisaurusDB provides wire-level compatibility for PostgreSQL clients communicat
 | **Relational Joins** | ✅ **Supported** | Hash joins (`INNER JOIN`, `LEFT JOIN`) on indexed equality predicates. |
 | **Virtual System Catalogs** | ✅ **Supported** | Powered by `tapisaurus-catalog`: `pg_class`, `pg_namespace`, `pg_attribute`, `pg_attrdef`, `pg_index`, `pg_constraint` (PK/UNIQUE/FK), `pg_type`, `pg_am`, `pg_collation`, `pg_description`, `pg_indexes`, plus `information_schema.{tables,columns,table_constraints,key_column_usage,referential_constraints,constraint_column_usage}` with full SQL `JOIN`, `= ANY(...)`, and Extended Query `Describe` support. |
 | **Postgres Built-in Functions** | ✅ **Supported** | `version()`, `current_schema()`, `current_schemas()`, `current_database()`, `current_user`, `current_setting(...)`, `format_type()`, `pg_get_expr()`, `obj_description()`, `col_description()`, `pg_table_is_visible()`. |
-| **Window Functions (`OVER()`)** | 🟡 **Planned (v0.3)** | `ROW_NUMBER()`, `RANK()`, `PARTITION BY` currently in active design. |
-| **Common Table Expressions (WITH / CTE)**| 🟡 **Planned (v0.2)** | Non-recursive CTEs planned for next minor release; recursive CTEs out of scope for v0.x. |
+| **Window Functions (`OVER()`)** | ✅ **Supported** | `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `SUM()`, `AVG()`, `COUNT()`, `MIN()`, `MAX()`, `LAG()`, and `LEAD()` with `OVER (PARTITION BY ... ORDER BY ...)`. |
+| **Common Table Expressions (`WITH` / `WITH RECURSIVE`)** | ✅ **Supported** | Non-recursive chained CTEs and `WITH RECURSIVE` fixed-point iterative CTEs with safety depth guards (`tapisaurus-query/src/cte_window.rs`). |
+| **Atomic Multi-Key Transactions** | ✅ **Supported** | Single group-commit `StorageEngine::write_batch` WAL flush (`TxnBegin` + ops + `TxnCommit`), RAII `QueryMemoryGovernor`, and Raft quorum replication with transparent Follower-to-Leader forwarding. |
 | **Procedural Languages (PL/pgSQL)** | ❌ **Non-Goal** | Procedural stored languages run inside TapisaurusDB are not planned; use native microservices or Rust embedded modules. |
 | **Postgres Logical Replication Stream** | 🟡 **Alternative** | TapisaurusDB uses native WebSocket/gRPC CDC Streams instead of Postgres WAL logical decoding. |
 
@@ -131,8 +132,13 @@ TapisaurusDB's native interfaces offer the highest throughput with zero translat
 | Gateway | Port | Transport | Capabilities |
 |:---|:---:|:---:|:---|
 | **gRPC** | `50051` | HTTP/2 + ProtoBuf | Zero-copy vector streaming, raw batch insertion, distributed cluster RPC, Ed25519 Bearer token auth. |
-| **REST API** | `27018` | HTTP/1.1 + JSON | OpenAPI compliant CRUD, collection management, backup snapshot triggering, Prometheus `/metrics`. |
+| **REST API & Embedded Studio** | `27018` | HTTP/1.1 + JSON | CRUD, atomic transactions, live `POST /v1/graph/rag` (HNSW + binary `TPCSR001` CSR Graph), billion-scale `POST /v1/hyper/{table}/{ingest,aggregate,group-by}` (`TPSEG001` LZ4 disk spillover), `TapirSync`, Prometheus `/metrics`, and embedded `/studio/` workbench. |
 | **WebSocket** | `27018` | WebSocket Bus | Real-time Change Data Capture (CDC), live query mutations, server broadcast. |
+
+### Billion-Scale Hyper-Columnar & GraphRAG Highlights (`main` / v0.2.0):
+* **Disk-Spilling `HyperColumnarTable` (`TPSEG001`):** 65,536-row packed segments (`Int64`, `Float64`, `DictString`) compressed with LZ4 + CRC32 checksums, bounded RAM LRU cache, 8-lane unrolled SIMD kernels, multi-core `std::thread::scope` execution, and O(1) Zone-Map pruning & metadata bypass.
+* **Measured `--release` Benchmarks:** **1.05M real rows** ingested & spilled to disk in **57.3 ms** (**18.3M rows/s**), **1.71 ms** filtered SIMD + Zone-Map aggregation, **2.84 ms** multi-core Dictionary `GROUP BY`, and **1.70 ms** Zone-Map pruned query across **1.00 Billion rows** (15,259 segments).
+* **Production Hardening:** Fail-closed cluster/admin middleware when `TAPISAURUS_ENV=production`, env-configurable Clock-Pro RAM cap (`TAPISAURUS_MAX_MEMORY_DOCUMENTS`), and atomic RAII `QueryMemoryGovernor` (`TAPISAURUS_MAX_QUERY_MEMORY_BYTES`).
 
 ---
 

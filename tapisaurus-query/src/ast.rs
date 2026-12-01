@@ -405,6 +405,18 @@ pub enum Statement {
         field: String,
         filter: Option<FilterExpr>,
     },
+    /// SQL Common Table Expression: `WITH [RECURSIVE] cte AS (...) SELECT ...`
+    WithCte {
+        recursive: bool,
+        ctes: Vec<crate::cte_window::CteDef>,
+        main_query: Box<Statement>,
+    },
+    /// SQL Window Function query: `SELECT ..., ROW_NUMBER() OVER (...) FROM ...`
+    WindowQuery {
+        base: Box<Statement>,
+        windows: Vec<crate::cte_window::WindowSpec>,
+        select_cols: Vec<String>,
+    },
     BeginTransaction,
     CommitTransaction,
     RollbackTransaction,

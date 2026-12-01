@@ -20,6 +20,87 @@ use crate::storage::memtable::{MemEntry, MemTable};
 use crate::storage::sstable::{SSTableReader, SSTableWriter};
 use crate::storage::wal::{Wal, WalOpType};
 
+/// A single atomic mutation inside a [`StorageEngine::write_batch`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteBatchOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+/// Atomic RAII query memory governor preventing OOM crashes from runaway queries.
+#[derive(Debug)]
+pub struct QueryMemoryGovernor {
+    limit_bytes: usize,
+    used_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII guard that automatically releases reserved query memory on drop.
+#[derive(Debug)]
+pub struct MemoryReservationGuard<'a> {
+    governor: &'a QueryMemoryGovernor,
+    reserved: usize,
+}
+
+impl Drop for MemoryReservationGuard<'_> {
+    fn drop(&mut self) {
+        self.governor
+            .used_bytes
+            .fetch_sub(self.reserved, Ordering::AcqRel);
+    }
+}
+
+impl QueryMemoryGovernor {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes: limit_bytes.max(1024 * 1024),
+            used_bytes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let limit = std::env::var("TAPISAURUS_MAX_QUERY_MEMORY_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64 * 1024 * 1024);
+        Self::new(limit)
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> TapisaurusResult<MemoryReservationGuard<'_>> {
+        let mut current = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next > self.limit_bytes {
+                return Err(TapisaurusError::Internal(format!(
+                    "Query memory limit exceeded: requested {} bytes, used {}/{} bytes",
+                    bytes, current, self.limit_bytes
+                )));
+            }
+            match self.used_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(MemoryReservationGuard {
+                        governor: self,
+                        reserved: bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 /// Configuration for the storage engine
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
@@ -281,6 +362,11 @@ impl StorageEngine {
         })
     }
 
+    /// Return the configured on-disk data directory for this storage engine.
+    pub fn data_dir(&self) -> &Path {
+        &self.config.data_dir
+    }
+
     /// Put a key-value pair into the storage engine.
     ///
     /// The write is logged to the WAL (if enabled) and inserted into the
@@ -343,6 +429,50 @@ impl StorageEngine {
         }
 
         Ok(())
+    }
+
+    /// Atomically apply a mixed batch of [`WriteBatchOp::Put`] and [`WriteBatchOp::Delete`]
+    /// mutations framed with `TxnBegin`/`TxnCommit` in a single WAL group-commit flush.
+    /// Guarantees all-or-nothing durability without partial-write corruption.
+    pub fn write_batch(&self, ops: &[WriteBatchOp]) -> TapisaurusResult<usize> {
+        self.check_open()?;
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        self.apply_write_backpressure()?;
+
+        if let Some(wal) = &self.wal {
+            let mut wal_ops: Vec<(WalOpType, &[u8], &[u8])> = Vec::with_capacity(ops.len() + 2);
+            wal_ops.push((WalOpType::TxnBegin, b"batch", b""));
+            for op in ops {
+                match op {
+                    WriteBatchOp::Put(k, v) => wal_ops.push((WalOpType::Put, k.as_slice(), v.as_slice())),
+                    WriteBatchOp::Delete(k) => wal_ops.push((WalOpType::Delete, k.as_slice(), b"")),
+                }
+            }
+            wal_ops.push((WalOpType::TxnCommit, b"batch", b""));
+            wal.append_batch(&wal_ops)?;
+        }
+
+        let active = self.active_memtable.read().clone();
+        for op in ops {
+            match op {
+                WriteBatchOp::Put(k, v) => {
+                    active.put(k.clone(), v.clone())?;
+                    self.block_cache.put(k.clone(), Some(v.clone()));
+                }
+                WriteBatchOp::Delete(k) => {
+                    active.delete(k.clone())?;
+                    self.block_cache.put(k.clone(), None);
+                }
+            }
+        }
+
+        if active.should_flush() {
+            self.maybe_flush_memtable()?;
+        }
+
+        Ok(ops.len())
     }
 
     /// Get a value by key.

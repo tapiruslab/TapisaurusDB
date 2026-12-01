@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod collections;
 pub mod graph;
 pub mod health;
+pub mod hyper;
 pub mod metrics;
 pub mod middleware;
 pub mod studio;
@@ -144,6 +145,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/graph/traverse", get(graph::traverse_graph))
         .route("/v1/graph/shortest_path", get(graph::shortest_path))
         .route("/v1/graph/stats", get(graph::graph_stats))
+        .route("/v1/graph/rag", post(graph::graph_rag_query))
+        .route("/v1/hyper", get(hyper::list_hyper_tables))
+        .route("/v1/hyper/{table}/stats", get(hyper::hyper_table_stats))
+        .route(
+            "/v1/hyper/{table}/aggregate",
+            post(hyper::aggregate_hyper_table),
+        )
+        .route(
+            "/v1/hyper/{table}/group-by",
+            post(hyper::group_by_hyper_table),
+        )
         .route("/v1/tapirsync/status", get(tapirsync::tapirsync_status))
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
@@ -219,6 +231,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/vector/search", post(vector::search_vector))
         .route("/v1/graph/vertices", post(graph::create_vertex))
         .route("/v1/graph/edges", post(graph::create_edge))
+        .route("/v1/hyper/{table}/ingest", post(hyper::ingest_hyper_batch))
+        .route("/v1/hyper/{table}", delete(hyper::drop_hyper_table))
         .route("/v1/backup/create", post(backup::backup_create))
         .route("/v1/system/compact", post(collections::system_compact))
         .layer(axum_middleware::from_fn(middleware::rbac_write_middleware))
