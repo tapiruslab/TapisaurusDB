@@ -165,22 +165,21 @@ pub async fn tapirsync_sync_tables(
         });
     }
 
-    let target_seq =
-        state.db.tapirsync_registry().status_summary().server_export_sequence + records.len() as u64;
-    let bundle = tapisaurus_core::TapirSyncBundle::new(
-        node_id,
-        0,
-        target_seq,
-        hlc,
-        records,
-        None,
-    );
+    let target_seq = state
+        .db
+        .tapirsync_registry()
+        .status_summary()
+        .server_export_sequence
+        + records.len() as u64;
+    let bundle = tapisaurus_core::TapirSyncBundle::new(node_id, 0, target_seq, hlc, records, None);
 
     match state.db.tapirsync_apply_bundle(&bundle) {
         Ok(ack) => (StatusCode::OK, Json(ApiResponse::ok(ack))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse::err(format!("Failed to apply Studio TapirSync: {e}"))),
+            Json(ApiResponse::err(format!(
+                "Failed to apply Studio TapirSync: {e}"
+            ))),
         ),
     }
 }

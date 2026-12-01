@@ -104,8 +104,8 @@ pub async fn insert_document(
             )
             .await
             {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&body_str).unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
+                let parsed: serde_json::Value = serde_json::from_str(&body_str)
+                    .unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
                 return (status, Json(ApiResponse::ok(parsed)));
             }
         }
@@ -176,12 +176,9 @@ pub async fn insert_document(
     match col.insert(doc) {
         Ok(id) => {
             let doc_val = serde_json::to_value(&doc_clone).ok();
-            let _ = super::cluster::replicate_raft_quorum(
-                &state,
-                format!("INSERT {name}"),
-                doc_val,
-            )
-            .await;
+            let _ =
+                super::cluster::replicate_raft_quorum(&state, format!("INSERT {name}"), doc_val)
+                    .await;
             state
                 .db
                 .change_stream_bus()
@@ -308,8 +305,8 @@ pub async fn update_document_put(
             )
             .await
             {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&body_str).unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
+                let parsed: serde_json::Value = serde_json::from_str(&body_str)
+                    .unwrap_or_else(|_| serde_json::json!({"forwarded": true, "raw": body_str}));
                 return (status, Json(ApiResponse::ok(parsed)));
             }
         }

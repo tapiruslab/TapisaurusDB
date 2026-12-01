@@ -39,7 +39,12 @@ async fn test_embedded_studio_routes_and_cors() {
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/studio/").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/studio/")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);

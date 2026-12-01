@@ -146,16 +146,16 @@ impl CsrGraph {
         for _ in 0..iterations {
             next.fill(base);
             let mut dangling_sum = 0.0f32;
-            for u in 0..n {
+            for (u, &rank) in ranks.iter().enumerate() {
                 let start = self.offsets[u] as usize;
                 let end = self.offsets[u + 1] as usize;
                 let deg = end - start;
                 if deg == 0 {
-                    dangling_sum += ranks[u];
+                    dangling_sum += rank;
                 } else {
-                    let contrib = damping * ranks[u] / deg as f32;
-                    for e_idx in start..end {
-                        next[self.targets[e_idx] as usize] += contrib;
+                    let contrib = damping * rank / deg as f32;
+                    for &target in &self.targets[start..end] {
+                        next[target as usize] += contrib;
                     }
                 }
             }
@@ -168,12 +168,7 @@ impl CsrGraph {
             std::mem::swap(&mut ranks, &mut next);
         }
 
-        let mut scored: Vec<(String, f32)> = self
-            .node_ids
-            .iter()
-            .cloned()
-            .zip(ranks)
-            .collect();
+        let mut scored: Vec<(String, f32)> = self.node_ids.iter().cloned().zip(ranks).collect();
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored
     }

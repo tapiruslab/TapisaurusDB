@@ -446,7 +446,9 @@ impl StorageEngine {
             wal_ops.push((WalOpType::TxnBegin, b"batch", b""));
             for op in ops {
                 match op {
-                    WriteBatchOp::Put(k, v) => wal_ops.push((WalOpType::Put, k.as_slice(), v.as_slice())),
+                    WriteBatchOp::Put(k, v) => {
+                        wal_ops.push((WalOpType::Put, k.as_slice(), v.as_slice()))
+                    }
                     WriteBatchOp::Delete(k) => wal_ops.push((WalOpType::Delete, k.as_slice(), b"")),
                 }
             }

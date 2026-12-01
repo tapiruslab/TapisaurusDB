@@ -91,8 +91,8 @@ pub fn parse_with_cte(input: &str) -> Result<Statement, String> {
         if !after_as.starts_with('(') {
             return Err(format!("Expected '(' after AS for CTE '{name}'"));
         }
-        let close_paren = find_matching_paren(after_as)
-            .ok_or_else(|| format!("Unclosed '(' in CTE '{name}'"))?;
+        let close_paren =
+            find_matching_paren(after_as).ok_or_else(|| format!("Unclosed '(' in CTE '{name}'"))?;
         let inner_sql = after_as[1..close_paren].trim();
 
         let (base_query, recursive_step, union_all) = if recursive {
@@ -150,7 +150,10 @@ pub fn has_window_function(select_sql: &str) -> bool {
 pub fn parse_window_select(input: &str) -> Result<Statement, String> {
     let trimmed = input.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_uppercase();
-    if !upper.starts_with("SELECT ") && !upper.starts_with("SELECT\t") && !upper.starts_with("SELECT\n") {
+    if !upper.starts_with("SELECT ")
+        && !upper.starts_with("SELECT\t")
+        && !upper.starts_with("SELECT\n")
+    {
         return Err("Window query must start with SELECT".into());
     }
 
@@ -252,9 +255,10 @@ fn parse_single_window_expr(expr: &str, idx: usize) -> Result<WindowSpec, String
     if let Some(pp) = part_pos {
         let after_part = over_body[pp + 9..].trim();
         let after_by = strip_leading_keyword(after_part, "BY").unwrap_or(after_part);
-        let end_rel = order_pos.map(|op| op.saturating_sub(pp + 9)).unwrap_or(after_part.len());
-        let part_slice = if order_pos.is_some() {
-            let abs_end = order_pos.unwrap();
+        let end_rel = order_pos
+            .map(|op| op.saturating_sub(pp + 9))
+            .unwrap_or(after_part.len());
+        let part_slice = if let Some(abs_end) = order_pos {
             let by_start = over_body[pp..abs_end]
                 .to_uppercase()
                 .find("BY")
@@ -590,12 +594,12 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Integer(x), Value::Float(y)) => {
-            (*x as f64).partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        (Value::Float(x), Value::Integer(y)) => {
-            x.partial_cmp(&(*y as f64)).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        (Value::Integer(x), Value::Float(y)) => (*x as f64)
+            .partial_cmp(y)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        (Value::Float(x), Value::Integer(y)) => x
+            .partial_cmp(&(*y as f64))
+            .unwrap_or(std::cmp::Ordering::Equal),
         (Value::String(x), Value::String(y)) => x.cmp(y),
         (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
         (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
@@ -668,17 +672,19 @@ fn find_top_level_keyword(s: &str, keyword: &str) -> Option<usize> {
             b')' if !in_sq && !in_dq => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if depth == 0 && !in_sq && !in_dq && i + kw_len <= bytes.len() {
-            if s.is_char_boundary(i)
-                && s.is_char_boundary(i + kw_len)
-                && s[i..i + kw_len].eq_ignore_ascii_case(keyword)
-            {
-                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-                let after_ok = i + kw_len == bytes.len()
-                    || (!bytes[i + kw_len].is_ascii_alphanumeric() && bytes[i + kw_len] != b'_');
-                if before_ok && after_ok {
-                    return Some(i);
-                }
+        if depth == 0
+            && !in_sq
+            && !in_dq
+            && i + kw_len <= bytes.len()
+            && s.is_char_boundary(i)
+            && s.is_char_boundary(i + kw_len)
+            && s[i..i + kw_len].eq_ignore_ascii_case(keyword)
+        {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after_ok = i + kw_len == bytes.len()
+                || (!bytes[i + kw_len].is_ascii_alphanumeric() && bytes[i + kw_len] != b'_');
+            if before_ok && after_ok {
+                return Some(i);
             }
         }
     }

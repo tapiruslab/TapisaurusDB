@@ -106,7 +106,15 @@ fn test_hyper_columnar_million_row_disk_spill_and_billion_row_zonemap() {
     // 3. Multi-core dictionary-indexed GROUP BY across spilled disk segments
     let gb_start = Instant::now();
     let (groups, gb_pruned) = table
-        .group_by_dict_sum_count("region", "amount", Some(("ts", ZonePredicateOp::Gte, (12 * DEFAULT_ROW_GROUP_SIZE) as f64)))
+        .group_by_dict_sum_count(
+            "region",
+            "amount",
+            Some((
+                "ts",
+                ZonePredicateOp::Gte,
+                (12 * DEFAULT_ROW_GROUP_SIZE) as f64,
+            )),
+        )
         .unwrap();
     let gb_ms = gb_start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(gb_pruned, 12);
@@ -269,8 +277,10 @@ async fn test_csr_binary_graph_and_live_graph_rag_endpoint() {
     });
     idx.insert("auth", vec![0.95, 0.1, 0.05, 0.0]).unwrap();
     idx.insert("vault", vec![0.1, 0.95, 0.05, 0.0]).unwrap();
-    db.vector_indexes()
-        .insert("entities".to_string(), Arc::new(parking_lot::RwLock::new(idx)));
+    db.vector_indexes().insert(
+        "entities".to_string(),
+        Arc::new(parking_lot::RwLock::new(idx)),
+    );
 
     let state = Arc::new(AppState {
         db,
@@ -346,7 +356,9 @@ async fn test_hyper_columnar_http_endpoints_and_disk_spill_recovery() {
     // 1. Ingest columnar batch #1 (ts: 0..1000, amount: 10.0, region: APAC/EU)
     let ts1: Vec<i64> = (0..1000).collect();
     let amt1: Vec<f64> = vec![10.0; 1000];
-    let reg1: Vec<&str> = (0..1000).map(|i| if i % 2 == 0 { "APAC" } else { "EU" }).collect();
+    let reg1: Vec<&str> = (0..1000)
+        .map(|i| if i % 2 == 0 { "APAC" } else { "EU" })
+        .collect();
     let res1 = app
         .clone()
         .oneshot(
@@ -500,7 +512,8 @@ async fn test_hyper_columnar_http_endpoints_and_disk_spill_recovery() {
 
     // 6. Verify TPSEG001 cold disk reload on fresh HyperColumnarTable::open_or_create
     let spill_path = dir.path().join("hyper").join("orders_stream");
-    let reloaded = HyperColumnarTable::open_or_create("orders_stream", Some(spill_path), 2).unwrap();
+    let reloaded =
+        HyperColumnarTable::open_or_create("orders_stream", Some(spill_path), 2).unwrap();
     assert_eq!(reloaded.total_rows(), 1004);
     assert_eq!(reloaded.segment_count(), 2);
     assert_eq!(reloaded.resident_segment_count(), 0); // Cold metadata-only load!

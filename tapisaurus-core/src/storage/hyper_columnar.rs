@@ -28,15 +28,17 @@ pub const HYPER_SEGMENT_MAGIC: &[u8; 8] = b"TPSEG001";
 /// Default row-group chunk size (65,536 rows — fits cleanly in L2/L3 cache).
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 65_536;
 
+/// Per-group `(sum, count)` accumulator map returned by [`HyperColumnarTable::group_by_dict_sum_count`].
+pub type GroupByAggMap = HashMap<String, (f64, u64)>;
+
+type PartialAgg = (f64, u64, Option<f64>, Option<f64>);
+
 /// Contiguous, zero-option packed column array for maximum SIMD & cache density.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PackedColumn {
     Int64(Vec<i64>),
     Float64(Vec<f64>),
-    DictString {
-        dict: Vec<String>,
-        codes: Vec<u32>,
-    },
+    DictString { dict: Vec<String>, codes: Vec<u32> },
 }
 
 impl PackedColumn {
@@ -404,6 +406,7 @@ impl PackedRowGroup {
 
 /// 8-lane unrolled SIMD-friendly sum over a contiguous `f64` slice.
 #[inline]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn simd_sum_f64_slice(vals: &[f64]) -> f64 {
     let mut a0 = 0.0f64;
     let mut a1 = 0.0f64;
@@ -627,7 +630,10 @@ impl HyperColumnarTable {
 
     /// Ingest a packed row-group segment (e.g., 65,536 rows), computing Zone Maps and
     /// spilling cold segments to LZ4-compressed `TPSEG001` files if `spill_dir` is configured.
-    pub fn append_segment(&mut self, columns: HashMap<String, PackedColumn>) -> Result<u64, String> {
+    pub fn append_segment(
+        &mut self,
+        columns: HashMap<String, PackedColumn>,
+    ) -> Result<u64, String> {
         let seg_id = self.next_segment_id;
         self.next_segment_id += 1;
 
@@ -686,10 +692,12 @@ impl HyperColumnarTable {
         if let Some(seg) = self.resident_cache.read().get(&meta.segment_id) {
             return Ok(Arc::clone(seg));
         }
-        let path = meta
-            .disk_path
-            .as_ref()
-            .ok_or_else(|| format!("Segment {} not resident and has no disk path", meta.segment_id))?;
+        let path = meta.disk_path.as_ref().ok_or_else(|| {
+            format!(
+                "Segment {} not resident and has no disk path",
+                meta.segment_id
+            )
+        })?;
         let raw = fs::read(path)
             .map_err(|e| format!("Failed to read segment '{}': {e}", path.display()))?;
         let group = Arc::new(PackedRowGroup::from_compressed_bytes(&raw)?);
@@ -786,39 +794,37 @@ impl HyperColumnarTable {
                 }
             } else {
                 let chunk_size = boundary_segments.len().div_ceil(threads);
-                let partials: Vec<Result<(f64, u64, Option<f64>, Option<f64>), String>> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = boundary_segments
-                            .chunks(chunk_size)
-                            .map(|slice| {
-                                scope.spawn(move || {
-                                    let mut ls = 0.0f64;
-                                    let mut lc = 0u64;
-                                    let mut lmin: Option<f64> = None;
-                                    let mut lmax: Option<f64> = None;
-                                    for meta in slice {
-                                        let seg = self.load_segment(meta)?;
-                                        let (s, c, mn, mx) = scan_boundary_segment(
-                                            &seg, target_col, p_col, op, thresh,
-                                        );
-                                        ls += s;
-                                        lc += c;
-                                        if let Some(v) = mn {
-                                            lmin = Some(lmin.map_or(v, |cur| cur.min(v)));
-                                        }
-                                        if let Some(v) = mx {
-                                            lmax = Some(lmax.map_or(v, |cur| cur.max(v)));
-                                        }
+                let partials: Vec<Result<PartialAgg, String>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = boundary_segments
+                        .chunks(chunk_size)
+                        .map(|slice| {
+                            scope.spawn(move || {
+                                let mut ls = 0.0f64;
+                                let mut lc = 0u64;
+                                let mut lmin: Option<f64> = None;
+                                let mut lmax: Option<f64> = None;
+                                for meta in slice {
+                                    let seg = self.load_segment(meta)?;
+                                    let (s, c, mn, mx) =
+                                        scan_boundary_segment(&seg, target_col, p_col, op, thresh);
+                                    ls += s;
+                                    lc += c;
+                                    if let Some(v) = mn {
+                                        lmin = Some(lmin.map_or(v, |cur| cur.min(v)));
                                     }
-                                    Ok((ls, lc, lmin, lmax))
-                                })
+                                    if let Some(v) = mx {
+                                        lmax = Some(lmax.map_or(v, |cur| cur.max(v)));
+                                    }
+                                }
+                                Ok((ls, lc, lmin, lmax))
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().map_err(|_| "Worker thread panicked".to_string())?)
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().map_err(|_| "Worker thread panicked".to_string())?)
+                        .collect()
+                });
 
                 for part in partials {
                     let (s, c, mn, mx) = part?;
@@ -853,7 +859,7 @@ impl HyperColumnarTable {
         group_col: &str,
         target_col: &str,
         predicate: Option<(&str, ZonePredicateOp, f64)>,
-    ) -> Result<(HashMap<String, (f64, u64)>, usize), String> {
+    ) -> Result<(GroupByAggMap, usize), String> {
         let mut active_segments: Vec<&SegmentMetadata> = Vec::new();
         let mut pruned = 0usize;
 
@@ -880,89 +886,91 @@ impl HyperColumnarTable {
         }
 
         let chunk_size = active_segments.len().div_ceil(threads);
-        let partial_maps: Vec<Result<HashMap<String, (f64, u64)>, String>> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = active_segments
-                    .chunks(chunk_size)
-                    .map(|slice| {
-                        scope.spawn(move || {
-                            let mut local: HashMap<String, (f64, u64)> = HashMap::new();
-                            for meta in slice {
-                                let seg = self.load_segment(meta)?;
-                                let Some(PackedColumn::DictString { dict, codes }) =
-                                    seg.columns.get(group_col)
-                                else {
-                                    continue;
-                                };
-                                // Fast per-segment array accumulators indexed directly by u32 dict code!
-                                let mut sums = vec![0.0f64; dict.len()];
-                                let mut counts = vec![0u64; dict.len()];
+        let partial_maps: Vec<Result<GroupByAggMap, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = active_segments
+                .chunks(chunk_size)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        let mut local: HashMap<String, (f64, u64)> = HashMap::new();
+                        for meta in slice {
+                            let seg = self.load_segment(meta)?;
+                            let Some(PackedColumn::DictString { dict, codes }) =
+                                seg.columns.get(group_col)
+                            else {
+                                continue;
+                            };
+                            // Fast per-segment array accumulators indexed directly by u32 dict code!
+                            let mut sums = vec![0.0f64; dict.len()];
+                            let mut counts = vec![0u64; dict.len()];
 
-                                let pred_all = predicate.is_none_or(|(p_col, op, thresh)| {
-                                    meta.zone_maps
-                                        .get(p_col)
-                                        .is_some_and(|zm| zm.satisfies_all(op, thresh))
-                                });
+                            let pred_all = predicate.is_none_or(|(p_col, op, thresh)| {
+                                meta.zone_maps
+                                    .get(p_col)
+                                    .is_some_and(|zm| zm.satisfies_all(op, thresh))
+                            });
 
-                                match seg.columns.get(target_col) {
-                                    Some(PackedColumn::Float64(targets)) => {
-                                        if pred_all {
+                            match seg.columns.get(target_col) {
+                                Some(PackedColumn::Float64(targets)) => {
+                                    if pred_all {
+                                        for i in 0..codes.len().min(targets.len()) {
+                                            let c = codes[i] as usize;
+                                            sums[c] += targets[i];
+                                            counts[c] += 1;
+                                        }
+                                    } else if let Some((p_col, op, thresh)) = predicate {
+                                        if let Some(p_slice) = seg.columns.get(p_col) {
                                             for i in 0..codes.len().min(targets.len()) {
-                                                let c = codes[i] as usize;
-                                                sums[c] += targets[i];
-                                                counts[c] += 1;
-                                            }
-                                        } else if let Some((p_col, op, thresh)) = predicate {
-                                            if let Some(p_slice) = seg.columns.get(p_col) {
-                                                for i in 0..codes.len().min(targets.len()) {
-                                                    if match_packed_val(p_slice, i, op, thresh) {
-                                                        let c = codes[i] as usize;
-                                                        sums[c] += targets[i];
-                                                        counts[c] += 1;
-                                                    }
+                                                if match_packed_val(p_slice, i, op, thresh) {
+                                                    let c = codes[i] as usize;
+                                                    sums[c] += targets[i];
+                                                    counts[c] += 1;
                                                 }
                                             }
                                         }
                                     }
-                                    Some(PackedColumn::Int64(targets)) => {
-                                        if pred_all {
-                                            for i in 0..codes.len().min(targets.len()) {
-                                                let c = codes[i] as usize;
-                                                sums[c] += targets[i] as f64;
-                                                counts[c] += 1;
-                                            }
-                                        } else if let Some((p_col, op, thresh)) = predicate {
-                                            if let Some(p_slice) = seg.columns.get(p_col) {
-                                                for i in 0..codes.len().min(targets.len()) {
-                                                    if match_packed_val(p_slice, i, op, thresh) {
-                                                        let c = codes[i] as usize;
-                                                        sums[c] += targets[i] as f64;
-                                                        counts[c] += 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
                                 }
-
-                                for (code_idx, key) in dict.iter().enumerate() {
-                                    if counts[code_idx] > 0 {
-                                        let e = local.entry(key.clone()).or_insert((0.0, 0));
-                                        e.0 += sums[code_idx];
-                                        e.1 += counts[code_idx];
+                                Some(PackedColumn::Int64(targets)) => {
+                                    if pred_all {
+                                        for i in 0..codes.len().min(targets.len()) {
+                                            let c = codes[i] as usize;
+                                            sums[c] += targets[i] as f64;
+                                            counts[c] += 1;
+                                        }
+                                    } else if let Some((p_col, op, thresh)) = predicate {
+                                        if let Some(p_slice) = seg.columns.get(p_col) {
+                                            for i in 0..codes.len().min(targets.len()) {
+                                                if match_packed_val(p_slice, i, op, thresh) {
+                                                    let c = codes[i] as usize;
+                                                    sums[c] += targets[i] as f64;
+                                                    counts[c] += 1;
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                                _ => {}
+                            }
+
+                            for (code_idx, key) in dict.iter().enumerate() {
+                                if counts[code_idx] > 0 {
+                                    let e = local.entry(key.clone()).or_insert((0.0, 0));
+                                    e.0 += sums[code_idx];
+                                    e.1 += counts[code_idx];
                                 }
                             }
-                            Ok(local)
-                        })
+                        }
+                        Ok(local)
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| "GroupBy worker panicked".to_string())?)
-                    .collect()
-            });
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "GroupBy worker panicked".to_string())?
+                })
+                .collect()
+        });
 
         for part in partial_maps {
             for (k, (s, c)) in part? {

@@ -59,7 +59,9 @@ pub use storage::columnar::{
     ColumnData, ColumnDataType, ColumnZoneMap, ColumnarBatch, ColumnarSchema, ColumnarStripe,
     HtapColumnarTable, ZonePredicateOp,
 };
-pub use storage::engine::{MemoryReservationGuard, QueryMemoryGovernor, StorageEngine, WriteBatchOp};
+pub use storage::engine::{
+    MemoryReservationGuard, QueryMemoryGovernor, StorageEngine, WriteBatchOp,
+};
 pub use storage::hyper_columnar::{
     HyperAggResult, HyperColumnarTable, PackedColumn, PackedRowGroup, PackedZoneMap,
     SegmentMetadata, DEFAULT_ROW_GROUP_SIZE, HYPER_SEGMENT_MAGIC,

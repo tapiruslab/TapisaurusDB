@@ -772,11 +772,8 @@ impl DatabaseContext {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8);
-        let table = tapisaurus_core::HyperColumnarTable::open_or_create(
-            name,
-            spill_dir,
-            max_resident,
-        )?;
+        let table =
+            tapisaurus_core::HyperColumnarTable::open_or_create(name, spill_dir, max_resident)?;
         let arc = Arc::new(parking_lot::RwLock::new(table));
         let entry = self
             .hyper_tables

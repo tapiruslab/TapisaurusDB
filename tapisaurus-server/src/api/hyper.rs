@@ -139,10 +139,7 @@ fn convert_rows_to_packed_columns(
             ColKind::Int64 => {
                 let mut vals = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let v = row
-                        .get(&col_name)
-                        .and_then(|val| val.as_i64())
-                        .unwrap_or(0);
+                    let v = row.get(&col_name).and_then(|val| val.as_i64()).unwrap_or(0);
                     vals.push(v);
                 }
                 out.insert(col_name, PackedColumn::Int64(vals));
@@ -347,7 +344,9 @@ pub async fn ingest_hyper_batch(
         Err(e) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(ApiResponse::err(format!("Memory governor rejected ingest: {e}"))),
+                Json(ApiResponse::err(format!(
+                    "Memory governor rejected ingest: {e}"
+                ))),
             );
         }
     };
@@ -364,10 +363,7 @@ pub async fn ingest_hyper_batch(
             match table.append_segment(packed) {
                 Ok(seg_id) => segment_ids.push(seg_id),
                 Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ApiResponse::err(e)),
-                    );
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
                 }
             }
         } else {
@@ -378,10 +374,7 @@ pub async fn ingest_hyper_batch(
                 match table.append_segment(chunk) {
                     Ok(seg_id) => segment_ids.push(seg_id),
                     Err(e) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ApiResponse::err(e)),
-                        );
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
                     }
                 }
                 offset = end;
@@ -436,10 +429,7 @@ pub async fn aggregate_hyper_table(
         match table.aggregate_filtered(&payload.target_column, pred) {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse::err(e)),
-                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
             }
         }
     };
@@ -494,10 +484,7 @@ pub async fn group_by_hyper_table(
         match table.group_by_dict_sum_count(&payload.group_column, &payload.target_column, pred) {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse::err(e)),
-                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
             }
         }
     };
