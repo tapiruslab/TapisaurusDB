@@ -9,9 +9,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -19,12 +20,25 @@ use tracing::{info, warn};
 
 use tapisaurus_query::DatabaseContext;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum RedisValue {
     String(Vec<u8>),
     Hash(HashMap<String, Vec<u8>>),
     List(VecDeque<Vec<u8>>),
     ZSet(Vec<(f64, String)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRedisEntry {
+    value: RedisValue,
+    expires_at_epoch_ms: Option<u64>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +62,78 @@ pub struct RedisStore {
 impl RedisStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Recover all persisted Redis Strings, Hashes, Lists, Sorted Sets, and active TTLs
+    /// from TapisaurusDB's durable WAL/LSM storage on startup.
+    pub fn recover_from_db(db: &DatabaseContext) -> Self {
+        let store = Self::new();
+        let Some(storage) = db.storage() else {
+            return store;
+        };
+        let now_ms = now_epoch_ms();
+        if let Ok(entries) = storage.prefix_scan(b"redis:v2:") {
+            for (k_bytes, v_bytes) in entries {
+                let Ok(k_str) = std::str::from_utf8(&k_bytes) else {
+                    continue;
+                };
+                let Some(key) = k_str.strip_prefix("redis:v2:") else {
+                    continue;
+                };
+                if let Ok(persisted) = serde_json::from_slice::<PersistedRedisEntry>(&v_bytes) {
+                    let expires_at = match persisted.expires_at_epoch_ms {
+                        Some(exp_ms) if exp_ms <= now_ms => {
+                            let _ = storage.delete(&k_bytes);
+                            continue;
+                        }
+                        Some(exp_ms) => {
+                            Some(Instant::now() + Duration::from_millis(exp_ms - now_ms))
+                        }
+                        None => None,
+                    };
+                    store.entries.insert(
+                        key.to_string(),
+                        RedisEntry {
+                            value: persisted.value,
+                            expires_at,
+                        },
+                    );
+                }
+            }
+        }
+        store
+    }
+
+    fn persist_key(&self, key: &str, db: Option<&DatabaseContext>) {
+        let Some(ctx) = db else {
+            return;
+        };
+        let Some(storage) = ctx.storage() else {
+            return;
+        };
+        if let Some(entry) = self.entries.get(key) {
+            let expires_at_epoch_ms = entry.expires_at.map(|inst| {
+                let rem = inst.saturating_duration_since(Instant::now());
+                now_epoch_ms().saturating_add(rem.as_millis() as u64)
+            });
+            let persisted = PersistedRedisEntry {
+                value: entry.value.clone(),
+                expires_at_epoch_ms,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&persisted) {
+                let skey = format!("redis:v2:{key}");
+                let _ = storage.put(skey.as_bytes(), &bytes);
+            }
+        }
+    }
+
+    fn delete_persisted_key(key: &str, db: Option<&DatabaseContext>) {
+        if let Some(ctx) = db {
+            if let Some(storage) = ctx.storage() {
+                let skey = format!("redis:v2:{key}");
+                let _ = storage.delete(skey.as_bytes());
+            }
+        }
     }
 
     fn get_valid(&self, key: &str) -> Option<RedisEntry> {
@@ -109,7 +195,11 @@ impl RedisStore {
             }
             "DBSIZE" => resp_int(self.entries.len() as i64),
             "FLUSHDB" | "FLUSHALL" => {
+                let keys: Vec<String> = self.entries.iter().map(|e| e.key().clone()).collect();
                 self.entries.clear();
+                for k in keys {
+                    Self::delete_persisted_key(&k, db);
+                }
                 resp_simple("OK")
             }
             "SET" => {
@@ -152,19 +242,14 @@ impl RedisStore {
                 if (nx && exists) || (xx && !exists) {
                     return resp_null();
                 }
-                if let Some(ctx) = db {
-                    if let Some(storage) = ctx.storage() {
-                        let skey = format!("redis:{key}");
-                        let _ = storage.put(skey.as_bytes(), &val);
-                    }
-                }
                 self.entries.insert(
-                    key,
+                    key.clone(),
                     RedisEntry {
                         value: RedisValue::String(val),
                         expires_at: ttl,
                     },
                 );
+                self.persist_key(&key, db);
                 resp_simple("OK")
             }
             "GET" => {
@@ -190,12 +275,7 @@ impl RedisStore {
                     if self.entries.remove(key.as_ref()).is_some() {
                         removed += 1;
                     }
-                    if let Some(ctx) = db {
-                        if let Some(storage) = ctx.storage() {
-                            let skey = format!("redis:{key}");
-                            let _ = storage.delete(skey.as_bytes());
-                        }
-                    }
+                    Self::delete_persisted_key(&key, db);
                 }
                 resp_int(removed)
             }
@@ -246,12 +326,13 @@ impl RedisStore {
                 };
                 let next = current.saturating_add(delta);
                 self.entries.insert(
-                    key,
+                    key.clone(),
                     RedisEntry {
                         value: RedisValue::String(next.to_string().into_bytes()),
                         expires_at: None,
                     },
                 );
+                self.persist_key(&key, db);
                 resp_int(next)
             }
             "MSET" => {
@@ -263,12 +344,13 @@ impl RedisStore {
                     let k = String::from_utf8_lossy(&args[i]).to_string();
                     let v = args[i + 1].clone();
                     self.entries.insert(
-                        k,
+                        k.clone(),
                         RedisEntry {
                             value: RedisValue::String(v),
                             expires_at: None,
                         },
                     );
+                    self.persist_key(&k, db);
                     i += 2;
                 }
                 resp_simple("OK")
@@ -302,6 +384,8 @@ impl RedisStore {
                 };
                 if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
                     entry.expires_at = Some(Instant::now() + dur);
+                    drop(entry);
+                    self.persist_key(&key, db);
                     resp_int(1)
                 } else {
                     resp_int(0)
@@ -335,24 +419,31 @@ impl RedisStore {
                     return resp_error("ERR wrong number of arguments for 'hset' command");
                 }
                 let key = String::from_utf8_lossy(&args[1]).to_string();
-                let mut entry = self.entries.entry(key).or_insert_with(|| RedisEntry {
-                    value: RedisValue::Hash(HashMap::new()),
-                    expires_at: None,
-                });
-                let RedisValue::Hash(ref mut map) = entry.value else {
-                    return resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
-                };
-                let mut added = 0i64;
-                let mut i = 2;
-                while i + 1 < args.len() {
-                    let f = String::from_utf8_lossy(&args[i]).to_string();
-                    if map.insert(f, args[i + 1].clone()).is_none() {
-                        added += 1;
+                let added = {
+                    let mut entry = self
+                        .entries
+                        .entry(key.clone())
+                        .or_insert_with(|| RedisEntry {
+                            value: RedisValue::Hash(HashMap::new()),
+                            expires_at: None,
+                        });
+                    let RedisValue::Hash(ref mut map) = entry.value else {
+                        return resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        );
+                    };
+                    let mut added = 0i64;
+                    let mut i = 2;
+                    while i + 1 < args.len() {
+                        let f = String::from_utf8_lossy(&args[i]).to_string();
+                        if map.insert(f, args[i + 1].clone()).is_none() {
+                            added += 1;
+                        }
+                        i += 2;
                     }
-                    i += 2;
-                }
+                    added
+                };
+                self.persist_key(&key, db);
                 resp_int(added)
             }
             "HGET" => {
@@ -403,23 +494,30 @@ impl RedisStore {
                     return resp_error("ERR wrong number of arguments");
                 }
                 let key = String::from_utf8_lossy(&args[1]).to_string();
-                let mut entry = self.entries.entry(key).or_insert_with(|| RedisEntry {
-                    value: RedisValue::List(VecDeque::new()),
-                    expires_at: None,
-                });
-                let RedisValue::List(ref mut list) = entry.value else {
-                    return resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
-                };
-                for val in &args[2..] {
-                    if cmd == "LPUSH" {
-                        list.push_front(val.clone());
-                    } else {
-                        list.push_back(val.clone());
+                let new_len = {
+                    let mut entry = self
+                        .entries
+                        .entry(key.clone())
+                        .or_insert_with(|| RedisEntry {
+                            value: RedisValue::List(VecDeque::new()),
+                            expires_at: None,
+                        });
+                    let RedisValue::List(ref mut list) = entry.value else {
+                        return resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        );
+                    };
+                    for val in &args[2..] {
+                        if cmd == "LPUSH" {
+                            list.push_front(val.clone());
+                        } else {
+                            list.push_back(val.clone());
+                        }
                     }
-                }
-                resp_int(list.len() as i64)
+                    list.len() as i64
+                };
+                self.persist_key(&key, db);
+                resp_int(new_len)
             }
             "LRANGE" => {
                 if args.len() < 4 {
@@ -469,35 +567,42 @@ impl RedisStore {
                     return resp_error("ERR wrong number of arguments for 'zadd' command");
                 }
                 let key = String::from_utf8_lossy(&args[1]).to_string();
-                let mut entry = self.entries.entry(key).or_insert_with(|| RedisEntry {
-                    value: RedisValue::ZSet(Vec::new()),
-                    expires_at: None,
-                });
-                let RedisValue::ZSet(ref mut zset) = entry.value else {
-                    return resp_error(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
-                };
-                let mut added = 0i64;
-                let mut i = 2;
-                while i + 1 < args.len() {
-                    let Ok(score) = String::from_utf8_lossy(&args[i]).parse::<f64>() else {
-                        return resp_error("ERR value is not a valid float");
+                let added = {
+                    let mut entry = self
+                        .entries
+                        .entry(key.clone())
+                        .or_insert_with(|| RedisEntry {
+                            value: RedisValue::ZSet(Vec::new()),
+                            expires_at: None,
+                        });
+                    let RedisValue::ZSet(ref mut zset) = entry.value else {
+                        return resp_error(
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        );
                     };
-                    let member = String::from_utf8_lossy(&args[i + 1]).to_string();
-                    if let Some(pos) = zset.iter().position(|(_, m)| m == &member) {
-                        zset[pos].0 = score;
-                    } else {
-                        zset.push((score, member));
-                        added += 1;
+                    let mut added = 0i64;
+                    let mut i = 2;
+                    while i + 1 < args.len() {
+                        let Ok(score) = String::from_utf8_lossy(&args[i]).parse::<f64>() else {
+                            return resp_error("ERR value is not a valid float");
+                        };
+                        let member = String::from_utf8_lossy(&args[i + 1]).to_string();
+                        if let Some(pos) = zset.iter().position(|(_, m)| m == &member) {
+                            zset[pos].0 = score;
+                        } else {
+                            zset.push((score, member));
+                            added += 1;
+                        }
+                        i += 2;
                     }
-                    i += 2;
-                }
-                zset.sort_by(|a, b| {
-                    a.0.partial_cmp(&b.0)
-                        .unwrap_or(Ordering::Equal)
-                        .then_with(|| a.1.cmp(&b.1))
-                });
+                    zset.sort_by(|a, b| {
+                        a.0.partial_cmp(&b.0)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| a.1.cmp(&b.1))
+                    });
+                    added
+                };
+                self.persist_key(&key, db);
                 resp_int(added)
             }
             "ZRANGE" => {
@@ -692,7 +797,7 @@ pub async fn run_redis_server_with_shutdown(
     mut shutdown: broadcast::Receiver<()>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    let store = Arc::new(RedisStore::new());
+    let store = Arc::new(RedisStore::recover_from_db(db.as_ref()));
     info!("Redis RESP2/RESP3 Wire Gateway listening on {addr}");
 
     loop {

@@ -657,6 +657,10 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
+pub(crate) fn find_top_level_keyword_pub(s: &str, keyword: &str) -> Option<usize> {
+    find_top_level_keyword(s, keyword)
+}
+
 fn find_top_level_keyword(s: &str, keyword: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let kw_len = keyword.len();

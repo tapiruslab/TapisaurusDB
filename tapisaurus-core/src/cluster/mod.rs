@@ -22,4 +22,6 @@ pub use raft::{
 pub use scatter_gather::{
     MergedQueryResult, PartitionResult, ScatterGatherCoordinator, ScatterPartition, ScatterQuery,
 };
-pub use sharding::{ShardDistribution, ShardRange, ShardRouter, TOTAL_SHARD_SLOTS};
+pub use sharding::{
+    ShardDistribution, ShardRange, ShardRouter, SlotMigrationTask, TOTAL_SHARD_SLOTS,
+};

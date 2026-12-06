@@ -15,6 +15,9 @@ use super::codecs::{decode_f64_alp, decode_int64_dod, encode_f64_alp, encode_int
 /// Default chunk size for time-series partitions.
 pub const DEFAULT_TS_CHUNK_SIZE: usize = 16_384;
 
+/// Magic header for CRC32-verified compressed TimeSeries snapshots (`TPTS0001`).
+pub const TIMESERIES_BINARY_MAGIC: &[u8; 8] = b"TPTS0001";
+
 /// Aggregated rollup bucket produced by [`TimeSeriesTable::time_bucket`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimeBucketRow {
@@ -340,6 +343,131 @@ impl TimeSeriesTable {
         });
         self.total_points = self.total_points.saturating_sub(dropped_points);
         dropped_points
+    }
+
+    /// Serialize the entire `TimeSeriesTable` (with Delta-of-Delta + ALP compressed chunks)
+    /// into a CRC32-verified `TPTS0001` binary payload for crash-safe disk persistence.
+    pub fn to_binary_bytes(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(64 + self.memory_bytes());
+        let name_b = self.metric.as_bytes();
+        payload.extend_from_slice(&(name_b.len() as u32).to_le_bytes());
+        payload.extend_from_slice(name_b);
+        payload.extend_from_slice(&(self.chunk_size as u32).to_le_bytes());
+        payload.extend_from_slice(&self.total_points.to_le_bytes());
+        payload.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+
+        for c in &self.chunks {
+            payload.extend_from_slice(&c.min_ts.to_le_bytes());
+            payload.extend_from_slice(&c.max_ts.to_le_bytes());
+            payload.extend_from_slice(&(c.count as u32).to_le_bytes());
+            let (ts_b, val_b) = match &c.payload {
+                ChunkPayload::Open { timestamps, values } => {
+                    (encode_int64_dod(timestamps), encode_f64_alp(values))
+                }
+                ChunkPayload::Compressed {
+                    ts_bytes,
+                    val_bytes,
+                } => (ts_bytes.clone(), val_bytes.clone()),
+            };
+            payload.extend_from_slice(&(ts_b.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&ts_b);
+            payload.extend_from_slice(&(val_b.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&val_b);
+        }
+
+        let crc = crc32fast::hash(&payload);
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(TIMESERIES_BINARY_MAGIC);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Deserialize and CRC32-verify a `TPTS0001` binary snapshot across server restarts.
+    pub fn from_binary_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 12 || &bytes[..8] != TIMESERIES_BINARY_MAGIC {
+            return Err("Invalid TPTS0001 binary header".into());
+        }
+        let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let payload = &bytes[12..];
+        let actual_crc = crc32fast::hash(payload);
+        if expected_crc != actual_crc {
+            return Err(format!(
+                "TPTS0001 CRC32 mismatch: expected {expected_crc:#x}, got {actual_crc:#x}"
+            ));
+        }
+
+        let mut pos = 0usize;
+        let read_u32 = |pos: &mut usize| -> Result<u32, String> {
+            if *pos + 4 > payload.len() {
+                return Err("Truncated TPTS0001 u32".into());
+            }
+            let v = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
+        };
+        let read_i64 = |pos: &mut usize| -> Result<i64, String> {
+            if *pos + 8 > payload.len() {
+                return Err("Truncated TPTS0001 i64".into());
+            }
+            let v = i64::from_le_bytes(payload[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            Ok(v)
+        };
+        let read_u64 = |pos: &mut usize| -> Result<u64, String> {
+            if *pos + 8 > payload.len() {
+                return Err("Truncated TPTS0001 u64".into());
+            }
+            let v = u64::from_le_bytes(payload[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            Ok(v)
+        };
+
+        let nlen = read_u32(&mut pos)? as usize;
+        if pos + nlen > payload.len() {
+            return Err("Truncated TPTS0001 metric name".into());
+        }
+        let metric = String::from_utf8(payload[pos..pos + nlen].to_vec())
+            .map_err(|e| format!("Invalid UTF-8 metric name: {e}"))?;
+        pos += nlen;
+        let chunk_size = read_u32(&mut pos)? as usize;
+        let total_points = read_u64(&mut pos)?;
+        let num_chunks = read_u32(&mut pos)? as usize;
+
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for _ in 0..num_chunks {
+            let min_ts = read_i64(&mut pos)?;
+            let max_ts = read_i64(&mut pos)?;
+            let count = read_u32(&mut pos)? as usize;
+            let ts_len = read_u32(&mut pos)? as usize;
+            if pos + ts_len > payload.len() {
+                return Err("Truncated TPTS0001 ts_bytes".into());
+            }
+            let ts_bytes = payload[pos..pos + ts_len].to_vec();
+            pos += ts_len;
+            let val_len = read_u32(&mut pos)? as usize;
+            if pos + val_len > payload.len() {
+                return Err("Truncated TPTS0001 val_bytes".into());
+            }
+            let val_bytes = payload[pos..pos + val_len].to_vec();
+            pos += val_len;
+            chunks.push(TsChunk {
+                min_ts,
+                max_ts,
+                count,
+                payload: ChunkPayload::Compressed {
+                    ts_bytes,
+                    val_bytes,
+                },
+            });
+        }
+
+        Ok(Self {
+            metric,
+            chunk_size: chunk_size.max(256),
+            chunks,
+            total_points,
+        })
     }
 }
 

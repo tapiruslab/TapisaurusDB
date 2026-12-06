@@ -47,7 +47,7 @@ pub use backup::{
 };
 pub use cluster::{
     DeterministicEpochBatch, DeterministicOp, DeterministicSequencer, DeterministicTxReceipt,
-    DeterministicTxSpec, NodeRole, RaftNode, ShardDistribution, ShardRouter,
+    DeterministicTxSpec, NodeRole, RaftNode, ShardDistribution, ShardRouter, SlotMigrationTask,
 };
 pub use document::{
     ColumnSchema, Document, DocumentId, ForeignKeyDef, HotColdCacheStats, HotColdCacheTracker,
@@ -70,10 +70,13 @@ pub use storage::hyper_columnar::{
     HyperAggResult, HyperColumnarTable, PackedColumn, PackedRowGroup, PackedZoneMap,
     SegmentMetadata, DEFAULT_ROW_GROUP_SIZE, HYPER_SEGMENT_MAGIC, HYPER_SEGMENT_MAGIC_V2,
 };
+pub use storage::io_engine::{AsyncIoEngine, PositionedIoEngine, ThreadPerCorePool};
 pub use storage::spatial::{
     encode_geohash_u64, haversine_meters, BoundingBox, SpatialHit, SpatialIndex, SpatialPoint,
 };
-pub use storage::timeseries::{TimeBucketRow, TimeSeriesTable, DEFAULT_TS_CHUNK_SIZE};
+pub use storage::timeseries::{
+    TimeBucketRow, TimeSeriesTable, DEFAULT_TS_CHUNK_SIZE, TIMESERIES_BINARY_MAGIC,
+};
 pub use stream::{ChangeEvent, ChangeStreamBus, OperationType};
 pub use tapirsync::{
     TapirSyncAck, TapirSyncBundle, TapirSyncHlc, TapirSyncPeerStatus, TapirSyncRecord,

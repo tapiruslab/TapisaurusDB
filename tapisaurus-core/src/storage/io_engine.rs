@@ -189,6 +189,236 @@ impl BatchedFileWriter {
     }
 }
 
+// ── Zero-Seek Concurrent Positioned I/O Engine (pread/pwrite & Windows FileExt) ─
+
+/// High-throughput positioned I/O engine with persistent file-descriptor caching
+/// and zero-seek concurrent reads (`pread`/`pwrite` on Linux/macOS, `seek_read`/`seek_write` on Windows).
+#[derive(Debug, Default)]
+pub struct PositionedIoEngine {
+    handles: dashmap::DashMap<PathBuf, Arc<std::fs::File>>,
+}
+
+impl PositionedIoEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_open(&self, path: &Path) -> Result<Arc<std::fs::File>, std::io::Error> {
+        if let Some(f) = self.handles.get(path) {
+            return Ok(Arc::clone(f.value()));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let arc = Arc::new(file);
+        self.handles.insert(path.to_path_buf(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Execute a batch of positioned reads on `path` using the cached file descriptor.
+    pub fn read_batch_at(
+        &self,
+        path: &Path,
+        ranges: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>, std::io::Error> {
+        let file = self.get_or_open(path)?;
+        let mut results = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            results.push(Self::pread_exact(&file, offset, len)?);
+        }
+        Ok(results)
+    }
+
+    /// Evict a cached handle (e.g. before deleting or renaming the file).
+    pub fn close_handle(&self, path: &Path) {
+        self.handles.remove(path);
+    }
+
+    #[cfg(unix)]
+    fn pread_exact(
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        use std::os::unix::fs::FileExt;
+        let mut buf = vec![0u8; len];
+        file.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+
+    #[cfg(windows)]
+    fn pread_exact(
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        use std::os::windows::fs::FileExt;
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            let n = file.seek_read(&mut buf[filled..], offset + filled as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF in positioned seek_read",
+                ));
+            }
+            filled += n;
+        }
+        Ok(buf)
+    }
+
+    #[cfg(unix)]
+    fn pwrite_all(file: &std::fs::File, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+    }
+
+    #[cfg(windows)]
+    fn pwrite_all(file: &std::fs::File, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "Zero bytes written in positioned seek_write",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+}
+
+impl AsyncIoEngine for PositionedIoEngine {
+    fn name(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            "linux-positioned-pread-pwrite"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "macos-positioned-pread-pwrite"
+        }
+        #[cfg(windows)]
+        {
+            "windows-positioned-seek-io"
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            "positioned-io"
+        }
+    }
+
+    fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, std::io::Error> {
+        let file = self.get_or_open(path)?;
+        Self::pread_exact(&file, offset, len)
+    }
+
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        let file = self.get_or_open(path)?;
+        Self::pwrite_all(&file, offset, data)
+    }
+
+    fn append(&self, path: &Path, data: &[u8]) -> Result<u64, std::io::Error> {
+        let file = self.get_or_open(path)?;
+        let offset = file.metadata()?.len();
+        Self::pwrite_all(&file, offset, data)?;
+        Ok(offset)
+    }
+
+    fn sync_data(&self, path: &Path) -> Result<(), std::io::Error> {
+        let file = self.get_or_open(path)?;
+        file.sync_data()
+    }
+}
+
+// ── Thread-per-Core Sharded Worker Pool (Zero Cross-Core Queue Contention) ────
+
+type CoreTask = Box<dyn FnOnce(usize) + Send + 'static>;
+
+/// Sharded Thread-per-Core execution pool routing each shard key deterministically
+/// to its owning worker thread (`hash(key) % num_cores`) to maximize L1/L2 cache locality.
+pub struct ThreadPerCorePool {
+    senders: Vec<std::sync::mpsc::SyncSender<CoreTask>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ThreadPerCorePool {
+    /// Spawn a sharded pool with `num_cores` dedicated worker threads (defaults to CPU count).
+    pub fn new(num_cores: usize) -> Self {
+        let cores = num_cores.max(1);
+        let mut senders = Vec::with_capacity(cores);
+        let mut workers = Vec::with_capacity(cores);
+
+        for core_id in 0..cores {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<CoreTask>(4096);
+            let handle = std::thread::Builder::new()
+                .name(format!("tapisaurus-core-{core_id}"))
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        task(core_id);
+                    }
+                })
+                .expect("Failed to spawn core worker thread");
+            senders.push(tx);
+            workers.push(handle);
+        }
+
+        Self { senders, workers }
+    }
+
+    /// Number of dedicated core shards in this pool.
+    pub fn core_count(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Compute the owning core index for `shard_key` using FNV-1a hashing.
+    #[inline]
+    pub fn core_for_key(&self, shard_key: &[u8]) -> usize {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in shard_key {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h as usize) % self.senders.len()
+    }
+
+    /// Execute `work` on the core owning `shard_key` and return its result synchronously.
+    pub fn execute_on_key<F, R>(&self, shard_key: &[u8], work: F) -> Result<R, String>
+    where
+        F: FnOnce(usize) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let core_id = self.core_for_key(shard_key);
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<R>(1);
+        let task: CoreTask = Box::new(move |cid| {
+            let val = work(cid);
+            let _ = res_tx.send(val);
+        });
+        self.senders[core_id]
+            .send(task)
+            .map_err(|_| "Core worker channel closed".to_string())?;
+        res_rx
+            .recv()
+            .map_err(|_| "Core worker dropped response".to_string())
+    }
+}
+
+impl Drop for ThreadPerCorePool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

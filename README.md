@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Rust](https://img.shields.io/badge/rust-1.88+_|__edition_2024-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
-[![Status](https://img.shields.io/badge/status-v0.3.0--Production_Ready-brightgreen.svg?style=for-the-badge)](https://github.com/tapiruslab/TapisaurusDB)
+[![Status](https://img.shields.io/badge/status-v0.4.0--Production_Ready-brightgreen.svg?style=for-the-badge)](https://github.com/tapiruslab/TapisaurusDB)
 [![Core Lint](https://img.shields.io/badge/8_of_9_crates-unsafe_code_forbidden-brightgreen.svg?style=for-the-badge)](tapisaurus-server/src/lib.rs)
 [![Tests](https://img.shields.io/badge/tests-380%2B_verified-success.svg?style=for-the-badge)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-BSL_1.1-purple.svg?style=for-the-badge)](LICENSE)

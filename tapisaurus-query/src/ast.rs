@@ -417,6 +417,24 @@ pub enum Statement {
         windows: Vec<crate::cte_window::WindowSpec>,
         select_cols: Vec<String>,
     },
+    /// `CREATE MATERIALIZED VIEW <name> AS <select_sql>`
+    CreateMaterializedView {
+        name: String,
+        query_sql: String,
+    },
+    /// `REFRESH MATERIALIZED VIEW <name>`
+    RefreshMaterializedView {
+        name: String,
+    },
+    /// `DROP MATERIALIZED VIEW [IF EXISTS] <name>`
+    DropMaterializedView {
+        name: String,
+    },
+    /// `INSERT / UPDATE / DELETE ... RETURNING * | col1, col2`
+    DmlReturning {
+        inner: Box<Statement>,
+        returning_cols: Vec<String>,
+    },
     BeginTransaction,
     CommitTransaction,
     RollbackTransaction,

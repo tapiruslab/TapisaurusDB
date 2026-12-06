@@ -183,6 +183,20 @@ impl SpatialIndex {
         self.leaves.len()
     }
 
+    /// Return all stored points for snapshot export or replication.
+    pub fn all_points(&self) -> Vec<SpatialPoint> {
+        let mut out = Vec::with_capacity(self.total_points);
+        for leaf in &self.leaves {
+            out.extend(leaf.points.iter().cloned());
+        }
+        out
+    }
+
+    /// Insert an already-constructed `SpatialPoint` (used during crash recovery).
+    pub fn insert_point(&mut self, pt: SpatialPoint) {
+        self.insert(pt.id, pt.lat, pt.lon, pt.metadata, pt.embedding);
+    }
+
     /// Insert a geo-point into the R-Tree (splitting overflowing leaves along Morton Z-order).
     pub fn insert(
         &mut self,

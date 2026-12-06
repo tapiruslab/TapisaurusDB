@@ -51,6 +51,7 @@ pub struct DatabaseContext {
     wasm_registry: Arc<tapisaurus_core::WasmUdfRegistry>,
     tapirsync_registry: Arc<tapisaurus_core::TapirSyncRegistry>,
     ast_cache: Arc<crate::cache::PreparedAstCache>,
+    materialized_views: DashMap<String, String>,
 }
 
 impl Default for DatabaseContext {
@@ -89,6 +90,7 @@ impl Default for DatabaseContext {
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
+            materialized_views: DashMap::new(),
         }
     }
 }
@@ -135,6 +137,7 @@ impl DatabaseContext {
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
+            materialized_views: DashMap::new(),
         };
         ctx.recover_from_storage()?;
         Ok(ctx)
@@ -178,6 +181,7 @@ impl DatabaseContext {
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
+            materialized_views: DashMap::new(),
         };
 
         ctx.recover_from_storage()?;
@@ -220,6 +224,7 @@ impl DatabaseContext {
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
+            materialized_views: DashMap::new(),
         };
 
         let _ = ctx.recover_from_storage();
@@ -263,6 +268,7 @@ impl DatabaseContext {
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
+            materialized_views: DashMap::new(),
         };
 
         let _ = ctx.recover_from_storage();
@@ -397,6 +403,59 @@ impl DatabaseContext {
                 {
                     let col = self.get_or_create_collection(&def.collection);
                     let _ = col.create_secondary_index(&def.field, def.unique);
+                }
+            }
+
+            // 8. Recover persisted Gorilla/ALP compressed TimeSeries tables (`ts:<metric>`)
+            let ts_entries = storage
+                .prefix_scan(b"ts:")
+                .map_err(|e| format!("Failed to scan time-series snapshots: {e}"))?;
+            for (key_bytes, val_bytes) in ts_entries {
+                if let Ok(key_str) = std::str::from_utf8(&key_bytes) {
+                    if let Some(metric) = key_str.strip_prefix("ts:") {
+                        if let Ok(ts_table) =
+                            tapisaurus_core::TimeSeriesTable::from_binary_bytes(&val_bytes)
+                        {
+                            self.timeseries_tables.insert(
+                                metric.to_string(),
+                                Arc::new(parking_lot::RwLock::new(ts_table)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 9. Recover persisted Spatial R-Tree points (`spatial:<index>:<id>`)
+            let sp_entries = storage
+                .prefix_scan(b"spatial:")
+                .map_err(|e| format!("Failed to scan spatial points: {e}"))?;
+            for (key_bytes, val_bytes) in sp_entries {
+                if let Ok(key_str) = std::str::from_utf8(&key_bytes) {
+                    let parts: Vec<&str> = key_str.splitn(3, ':').collect();
+                    if parts.len() == 3 {
+                        let idx_name = parts[1];
+                        if let Ok(pt) =
+                            serde_json::from_slice::<tapisaurus_core::SpatialPoint>(&val_bytes)
+                        {
+                            let idx_arc = self.get_or_create_spatial_index(idx_name);
+                            idx_arc.write().insert_point(pt);
+                        }
+                    }
+                }
+            }
+
+            // 10. Recover persisted Materialized View definitions (`meta:mview:<name>`)
+            let mv_entries = storage
+                .prefix_scan(b"meta:mview:")
+                .map_err(|e| format!("Failed to scan materialized views: {e}"))?;
+            for (key_bytes, val_bytes) in mv_entries {
+                if let Ok(key_str) = std::str::from_utf8(&key_bytes) {
+                    if let Some(view_name) = key_str.strip_prefix("meta:mview:") {
+                        if let Ok(query_sql) = String::from_utf8(val_bytes) {
+                            self.materialized_views
+                                .insert(view_name.to_string(), query_sql);
+                        }
+                    }
                 }
             }
         }
@@ -776,6 +835,46 @@ impl DatabaseContext {
                 ))
             })
             .clone()
+    }
+
+    /// Persist a `TimeSeriesTable` snapshot (`TPTS0001` CRC32 + DoD/ALP) to WAL/LSM storage.
+    pub fn persist_timeseries(&self, metric: &str) -> Result<(), String> {
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+        let Some(ts_arc) = self.timeseries_tables.get(metric).map(|e| e.clone()) else {
+            return Ok(());
+        };
+        let bytes = ts_arc.read().to_binary_bytes();
+        let key = format!("ts:{metric}");
+        storage
+            .put(key.as_bytes(), &bytes)
+            .map_err(|e| format!("Failed to persist time-series '{metric}': {e}"))
+    }
+
+    /// Atomically persist newly inserted spatial points to WAL/LSM storage via `WriteBatch`.
+    pub fn persist_spatial_points(
+        &self,
+        index_name: &str,
+        points: &[tapisaurus_core::SpatialPoint],
+    ) -> Result<(), String> {
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+        if points.is_empty() {
+            return Ok(());
+        }
+        let mut ops = Vec::with_capacity(points.len());
+        for pt in points {
+            let key = format!("spatial:{index_name}:{}", pt.id).into_bytes();
+            let val = serde_json::to_vec(pt)
+                .map_err(|e| format!("Failed to serialize spatial point '{}': {e}", pt.id))?;
+            ops.push(tapisaurus_core::WriteBatchOp::Put(key, val));
+        }
+        storage
+            .write_batch(&ops)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to persist spatial batch: {e}"))
     }
 
     /// Access native R-Tree + GeoHash `SpatialIndex` maps.
@@ -2530,11 +2629,11 @@ impl DatabaseContext {
             }
             Statement::Delete { collection, filter } => {
                 let col = self.get_or_create_collection(&collection);
-                let matching_ids: Vec<String> =
+                let matching_docs: Vec<Document> =
                     if let Some((pk_field, pk_id)) = Self::extract_primary_key_eq(&filter) {
                         if let Ok(doc) = col.find_by_id(&pk_id) {
                             if filter.matches(&doc) {
-                                vec![doc.id.as_str().to_string()]
+                                vec![doc]
                             } else {
                                 Vec::new()
                             }
@@ -2542,18 +2641,123 @@ impl DatabaseContext {
                             Vec::new()
                         } else {
                             col.find_all(None)
-                                .iter()
+                                .into_iter()
                                 .filter(|d| filter.matches(d))
-                                .map(|d| d.id.as_str().to_string())
                                 .collect()
                         }
                     } else {
                         col.find_all(None)
-                            .iter()
+                            .into_iter()
                             .filter(|d| filter.matches(d))
-                            .map(|d| d.id.as_str().to_string())
                             .collect()
                     };
+
+                // Enforce Foreign Key referential integrity (ON DELETE RESTRICT / CASCADE / SET NULL)
+                if !matching_docs.is_empty() {
+                    let all_cols = self.all_collections();
+                    // First pass: check RESTRICT / NO ACTION violations before mutating anything
+                    for (child_name, child_col) in &all_cols {
+                        if child_name == &collection {
+                            continue;
+                        }
+                        if let Some(schema) = child_col.relational_schema() {
+                            for fk in &schema.foreign_keys {
+                                if fk.referenced_table.eq_ignore_ascii_case(&collection) {
+                                    let action = fk.on_delete.to_ascii_uppercase();
+                                    if action == "RESTRICT" || action == "NO ACTION" {
+                                        let child_docs = child_col.find_all(None);
+                                        for parent_doc in &matching_docs {
+                                            let parent_val = if fk.referenced_column == "_id"
+                                                || fk.referenced_column == "id"
+                                            {
+                                                parent_doc
+                                                    .get(&fk.referenced_column)
+                                                    .cloned()
+                                                    .unwrap_or_else(|| {
+                                                        Value::String(
+                                                            parent_doc.id.as_str().to_string(),
+                                                        )
+                                                    })
+                                            } else {
+                                                match parent_doc.get(&fk.referenced_column) {
+                                                    Some(v) => v.clone(),
+                                                    None => continue,
+                                                }
+                                            };
+                                            if child_docs
+                                                .iter()
+                                                .any(|cd| cd.get(&fk.column) == Some(&parent_val))
+                                            {
+                                                return Err(format!(
+                                                    "Foreign key violation ({}): cannot delete from '{}' because '{}' references it via '{}'",
+                                                    fk.constraint_name, collection, child_name, fk.column
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Second pass: apply ON DELETE CASCADE and ON DELETE SET NULL
+                    for (child_name, child_col) in &all_cols {
+                        if child_name == &collection {
+                            continue;
+                        }
+                        if let Some(schema) = child_col.relational_schema() {
+                            for fk in &schema.foreign_keys {
+                                if fk.referenced_table.eq_ignore_ascii_case(&collection) {
+                                    let action = fk.on_delete.to_ascii_uppercase();
+                                    if action != "CASCADE" && action != "SET NULL" {
+                                        continue;
+                                    }
+                                    for parent_doc in &matching_docs {
+                                        let parent_val = if fk.referenced_column == "_id"
+                                            || fk.referenced_column == "id"
+                                        {
+                                            parent_doc
+                                                .get(&fk.referenced_column)
+                                                .cloned()
+                                                .unwrap_or_else(|| {
+                                                    Value::String(
+                                                        parent_doc.id.as_str().to_string(),
+                                                    )
+                                                })
+                                        } else {
+                                            match parent_doc.get(&fk.referenced_column) {
+                                                Some(v) => v.clone(),
+                                                None => continue,
+                                            }
+                                        };
+                                        let child_filter = FilterExpr::Field {
+                                            field: fk.column.clone(),
+                                            op: Operator::Eq,
+                                            value: parent_val,
+                                        };
+                                        if action == "CASCADE" {
+                                            let _ = self.execute(Statement::Delete {
+                                                collection: child_name.clone(),
+                                                filter: child_filter,
+                                            })?;
+                                        } else if action == "SET NULL" {
+                                            let _ = self.execute(Statement::Update {
+                                                collection: child_name.clone(),
+                                                filter: child_filter,
+                                                updates: vec![(fk.column.clone(), Value::Null)],
+                                            })?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let matching_ids: Vec<String> = matching_docs
+                    .into_iter()
+                    .map(|d| d.id.as_str().to_string())
+                    .collect();
 
                 let count = matching_ids.len() as u64;
                 for id in matching_ids {
@@ -3016,6 +3220,138 @@ impl DatabaseContext {
                 windows,
                 select_cols,
             } => crate::cte_window::execute_window_query(self, *base, windows, select_cols),
+            Statement::CreateMaterializedView { name, query_sql } => {
+                let parsed = crate::parser::parse_query(&query_sql)?;
+                let QueryResult::Documents(rows) = self.execute(parsed)? else {
+                    return Err("Materialized view query must return document rows".into());
+                };
+                self.drop_collection(&name);
+                let col = self.get_or_create_collection(&name);
+                let row_count = rows.len();
+                if !rows.is_empty() {
+                    col.insert_many(rows).map_err(|e| e.to_string())?;
+                }
+                self.materialized_views
+                    .insert(name.clone(), query_sql.clone());
+                if let Some(storage) = &self.storage {
+                    let key = format!("meta:mview:{name}");
+                    let _ = storage.put(key.as_bytes(), query_sql.as_bytes());
+                }
+                Ok(QueryResult::Success(format!(
+                    "Materialized view '{name}' created ({row_count} rows)"
+                )))
+            }
+            Statement::RefreshMaterializedView { name } => {
+                let Some(query_sql) = self.materialized_views.get(&name).map(|v| v.clone()) else {
+                    return Err(format!("Materialized view '{name}' does not exist"));
+                };
+                let parsed = crate::parser::parse_query(&query_sql)?;
+                let QueryResult::Documents(rows) = self.execute(parsed)? else {
+                    return Err("Materialized view query must return document rows".into());
+                };
+                self.drop_collection(&name);
+                let col = self.get_or_create_collection(&name);
+                let row_count = rows.len();
+                if !rows.is_empty() {
+                    col.insert_many(rows).map_err(|e| e.to_string())?;
+                }
+                Ok(QueryResult::Success(format!(
+                    "Materialized view '{name}' refreshed ({row_count} rows)"
+                )))
+            }
+            Statement::DropMaterializedView { name } => {
+                self.materialized_views.remove(&name);
+                if let Some(storage) = &self.storage {
+                    let key = format!("meta:mview:{name}");
+                    let _ = storage.delete(key.as_bytes());
+                }
+                self.drop_collection(&name);
+                Ok(QueryResult::Success(format!(
+                    "Materialized view '{name}' dropped"
+                )))
+            }
+            Statement::DmlReturning {
+                inner,
+                returning_cols,
+            } => {
+                let project_docs = |docs: Vec<Document>| -> Vec<Document> {
+                    if returning_cols.is_empty() || returning_cols.iter().any(|c| c == "*") {
+                        return docs;
+                    }
+                    docs.into_iter()
+                        .map(|d| {
+                            let mut proj = Document::with_id(d.id.as_str());
+                            for col_name in &returning_cols {
+                                if col_name == "_id" {
+                                    proj.set("_id", d.id.as_str());
+                                } else if let Some(v) = d.get(col_name) {
+                                    proj.set(col_name.as_str(), v.clone());
+                                }
+                            }
+                            proj
+                        })
+                        .collect()
+                };
+
+                match *inner {
+                    Statement::Insert {
+                        collection,
+                        documents,
+                    } => {
+                        let res = self.execute(Statement::Insert {
+                            collection: collection.clone(),
+                            documents,
+                        })?;
+                        let QueryResult::Inserted(ids) = res else {
+                            return Ok(res);
+                        };
+                        let col = self.get_or_create_collection(&collection);
+                        let mut out = Vec::with_capacity(ids.len());
+                        for id in ids {
+                            if let Ok(doc) = col.find_by_id(&id) {
+                                out.push(doc);
+                            }
+                        }
+                        Ok(QueryResult::Documents(project_docs(out)))
+                    }
+                    Statement::Update {
+                        collection,
+                        filter,
+                        updates,
+                    } => {
+                        let col = self.get_or_create_collection(&collection);
+                        let matched_ids: Vec<String> = col
+                            .find_all(None)
+                            .into_iter()
+                            .filter(|d| filter.matches(d))
+                            .map(|d| d.id.as_str().to_string())
+                            .collect();
+                        let _ = self.execute(Statement::Update {
+                            collection: collection.clone(),
+                            filter,
+                            updates,
+                        })?;
+                        let mut out = Vec::with_capacity(matched_ids.len());
+                        for id in matched_ids {
+                            if let Ok(doc) = col.find_by_id(&id) {
+                                out.push(doc);
+                            }
+                        }
+                        Ok(QueryResult::Documents(project_docs(out)))
+                    }
+                    Statement::Delete { collection, filter } => {
+                        let col = self.get_or_create_collection(&collection);
+                        let deleted_docs: Vec<Document> = col
+                            .find_all(None)
+                            .into_iter()
+                            .filter(|d| filter.matches(d))
+                            .collect();
+                        let _ = self.execute(Statement::Delete { collection, filter })?;
+                        Ok(QueryResult::Documents(project_docs(deleted_docs)))
+                    }
+                    other => self.execute(other),
+                }
+            }
             Statement::Set { key, value } => Ok(QueryResult::Success(format!(
                 "SET {key} = '{value}' acknowledged"
             ))),

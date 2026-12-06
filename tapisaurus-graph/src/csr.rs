@@ -485,12 +485,9 @@ impl CsrGraph {
         }
 
         let mut groups: HashMap<usize, Vec<String>> = HashMap::new();
-        for i in 0..n {
+        for (i, id) in self.node_ids.iter().enumerate() {
             let root = find(&mut parent, i);
-            groups
-                .entry(root)
-                .or_default()
-                .push(self.node_ids[i].clone());
+            groups.entry(root).or_default().push(id.clone());
         }
         let mut out: Vec<Vec<String>> = groups.into_values().collect();
         out.sort_by_key(|a| std::cmp::Reverse(a.len()));

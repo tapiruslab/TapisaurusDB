@@ -1,7 +1,7 @@
 # 🧩 TapisaurusDB Official Wire Protocol Compatibility Matrix
 
 > **Last Updated:** December 2026  
-> **Release Target:** TapisaurusDB v0.3.0 (Production-Ready 6-Way Multi-Model Server)  
+> **Release Target:** TapisaurusDB v0.4.0 (Production-Ready 6-Way Multi-Model Server)  
 > **Engine Architecture:** Clean-Slate Safe Rust Kernel with 6 Native Wire Gateways (PostgreSQL, MySQL, MongoDB, Redis RESP3, gRPC, REST/WS), `TPSEG002` ALP/Gorilla Hyper-Columnar, PQ8/RaBitQ Vectors, Full CSR GraphRAG, Native Time-Series & Spatial R-Tree  
 
 ---
@@ -65,6 +65,8 @@ TapisaurusDB provides wire-level compatibility for PostgreSQL clients communicat
 | **Postgres Built-in Functions** | ✅ **Supported** | `version()`, `current_schema()`, `current_schemas()`, `current_database()`, `current_user`, `current_setting(...)`, `format_type()`, `pg_get_expr()`, `obj_description()`, `col_description()`, `pg_table_is_visible()`. |
 | **Window Functions (`OVER()`)** | ✅ **Supported** | `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `SUM()`, `AVG()`, `COUNT()`, `MIN()`, `MAX()`, `LAG()`, and `LEAD()` with `OVER (PARTITION BY ... ORDER BY ...)`. |
 | **Common Table Expressions (`WITH` / `WITH RECURSIVE`)** | ✅ **Supported** | Non-recursive chained CTEs and `WITH RECURSIVE` fixed-point iterative CTEs with safety depth guards (`tapisaurus-query/src/cte_window.rs`). |
+| **Materialized Views & `RETURNING`** | ✅ **Supported** | `CREATE / REFRESH / DROP MATERIALIZED VIEW` (persisted across restarts) and `INSERT / UPDATE / DELETE ... RETURNING * | cols`. |
+| **Foreign Key Referential Actions** | ✅ **Supported** | Automatic `ON DELETE CASCADE`, `ON DELETE RESTRICT`, and `ON DELETE SET NULL` enforcement across related collections. |
 | **Atomic Multi-Key Transactions** | ✅ **Supported** | Single group-commit `StorageEngine::write_batch` WAL flush (`TxnBegin` + ops + `TxnCommit`), RAII `QueryMemoryGovernor`, and Raft quorum replication with transparent Follower-to-Leader forwarding. |
 | **Procedural Languages (PL/pgSQL)** | ❌ **Non-Goal** | Procedural stored languages run inside TapisaurusDB are not planned; use native microservices or Rust embedded modules. |
 | **Postgres Logical Replication Stream** | 🟡 **Alternative** | TapisaurusDB uses native WebSocket/gRPC CDC Streams instead of Postgres WAL logical decoding. |

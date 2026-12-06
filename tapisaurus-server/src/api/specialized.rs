@@ -40,19 +40,35 @@ pub async fn timeseries_ingest(
 ) -> impl IntoResponse {
     let start = Instant::now();
     let ts_arc = state.db.get_or_create_timeseries(&metric);
-    let mut ts = ts_arc.write();
-    match ts.ingest_batch(&payload.timestamps_ms, &payload.values) {
-        Ok(ingested) => (
-            StatusCode::CREATED,
-            Json(ApiResponse::ok(serde_json::json!({
-                "metric": metric,
-                "points_ingested": ingested,
-                "total_points": ts.total_points(),
-                "chunk_count": ts.chunk_count(),
-                "compressed_bytes": ts.memory_bytes(),
-                "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0
-            }))),
-        ),
+    let result = {
+        let mut ts = ts_arc.write();
+        ts.ingest_batch(&payload.timestamps_ms, &payload.values)
+            .map(|ingested| {
+                (
+                    ingested,
+                    ts.total_points(),
+                    ts.chunk_count(),
+                    ts.memory_bytes(),
+                )
+            })
+    };
+    match result {
+        Ok((ingested, total_points, chunk_count, compressed_bytes)) => {
+            if let Err(e) = state.db.persist_timeseries(&metric) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
+            }
+            (
+                StatusCode::CREATED,
+                Json(ApiResponse::ok(serde_json::json!({
+                    "metric": metric,
+                    "points_ingested": ingested,
+                    "total_points": total_points,
+                    "chunk_count": chunk_count,
+                    "compressed_bytes": compressed_bytes,
+                    "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0
+                }))),
+            )
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e))),
     }
 }
@@ -117,15 +133,21 @@ pub async fn timeseries_retention(
             ))),
         );
     };
-    let mut ts = ts_arc.write();
-    let dropped = ts.enforce_retention(payload.cutoff_ts_ms);
+    let (dropped, remaining_points, chunk_count) = {
+        let mut ts = ts_arc.write();
+        let dropped = ts.enforce_retention(payload.cutoff_ts_ms);
+        (dropped, ts.total_points(), ts.chunk_count())
+    };
+    if let Err(e) = state.db.persist_timeseries(&metric) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
+    }
     (
         StatusCode::OK,
         Json(ApiResponse::ok(serde_json::json!({
             "metric": metric,
             "dropped_points": dropped,
-            "remaining_points": ts.total_points(),
-            "chunk_count": ts.chunk_count()
+            "remaining_points": remaining_points,
+            "chunk_count": chunk_count
         }))),
     )
 }
@@ -177,18 +199,34 @@ pub async fn spatial_insert(
     Json(payload): Json<SpatialInsertRequest>,
 ) -> impl IntoResponse {
     let idx_arc = state.db.get_or_create_spatial_index(&index_name);
-    let mut idx = idx_arc.write();
     let count = payload.points.len();
-    for p in payload.points {
-        idx.insert(p.id, p.lat, p.lon, p.metadata, p.embedding);
+    let mut persisted_pts = Vec::with_capacity(count);
+    let (total_points, rtree_leaves) = {
+        let mut idx = idx_arc.write();
+        for p in payload.points {
+            let pt = tapisaurus_core::SpatialPoint {
+                id: p.id,
+                lat: p.lat,
+                lon: p.lon,
+                geohash: tapisaurus_core::encode_geohash_u64(p.lat, p.lon),
+                metadata: p.metadata,
+                embedding: p.embedding,
+            };
+            idx.insert_point(pt.clone());
+            persisted_pts.push(pt);
+        }
+        (idx.len(), idx.leaf_count())
+    };
+    if let Err(e) = state.db.persist_spatial_points(&index_name, &persisted_pts) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::err(e)));
     }
     (
         StatusCode::CREATED,
         Json(ApiResponse::ok(serde_json::json!({
             "index": index_name,
             "inserted": count,
-            "total_points": idx.len(),
-            "rtree_leaves": idx.leaf_count()
+            "total_points": total_points,
+            "rtree_leaves": rtree_leaves
         }))),
     )
 }

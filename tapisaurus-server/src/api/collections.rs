@@ -111,7 +111,7 @@ pub async fn insert_document(
         }
     }
 
-    let actual_doc_val = if let Some(inner) = doc_val.get("document").cloned() {
+    let mut actual_doc_val = if let Some(inner) = doc_val.get("document").cloned() {
         if inner.is_object() {
             inner
         } else {
@@ -120,6 +120,25 @@ pub async fn insert_document(
     } else {
         doc_val
     };
+
+    // Enforce Row-Level Security (RLS) policy if registered on this collection
+    let rls = super::admin_security::rls_for_db(&state.db);
+    if rls.get_policy(&name).is_some() {
+        let Some(tenant_ctx) = super::admin_security::extract_tenant_context(
+            &headers,
+            tapisaurus_security::Role::ReadWrite,
+        ) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiResponse::err(format!(
+                    "RLS policy active on '{name}': missing 'X-Tenant-Id' header"
+                ))),
+            );
+        };
+        if let Err(e) = rls.validate_and_stamp_write(&name, &tenant_ctx, &mut actual_doc_val) {
+            return (StatusCode::FORBIDDEN, Json(ApiResponse::err(e)));
+        }
+    }
 
     let doc = match Document::from_json_value(actual_doc_val) {
         Some(d) => d,
@@ -198,14 +217,22 @@ pub async fn insert_document(
 pub async fn get_collection_documents(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    headers: HeaderMap,
     Query(pagination): Query<PaginationQuery>,
 ) -> impl IntoResponse {
     let col = state.db.get_or_create_collection(&name);
     let skip_count = pagination.offset.or(pagination.skip).unwrap_or(0);
     let limit_count = pagination.limit.unwrap_or(100);
 
-    let docs = col.find_paginated(skip_count, limit_count);
-    let output: Vec<serde_json::Value> = docs
+    let rls = super::admin_security::rls_for_db(&state.db);
+    let has_rls = rls.get_policy(&name).is_some();
+
+    let docs = if has_rls {
+        col.find_all(None)
+    } else {
+        col.find_paginated(skip_count, limit_count)
+    };
+    let mut output: Vec<serde_json::Value> = docs
         .into_iter()
         .map(|d| {
             let mut val = serde_json::to_value(&d.fields).unwrap_or(serde_json::Value::Null);
@@ -218,6 +245,23 @@ pub async fn get_collection_documents(
             val
         })
         .collect();
+
+    if has_rls {
+        let tenant_ctx = super::admin_security::extract_tenant_context(
+            &headers,
+            tapisaurus_security::Role::ReadOnly,
+        );
+        output = match tenant_ctx {
+            Some(ctx) => rls
+                .filter_readable(&name, &ctx, output)
+                .into_iter()
+                .skip(skip_count)
+                .take(limit_count)
+                .collect(),
+            None => Vec::new(),
+        };
+    }
+
     Json(ApiResponse::ok(output))
 }
 

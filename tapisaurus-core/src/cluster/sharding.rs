@@ -26,6 +26,16 @@ pub struct ShardDistribution {
     pub ranges: Vec<ShardRange>,
 }
 
+/// Contiguous virtual slot migration plan generated during cluster auto-rebalancing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotMigrationTask {
+    pub start_slot: u16,
+    pub end_slot: u16,
+    pub slot_count: u16,
+    pub from_node: String,
+    pub to_node: String,
+}
+
 /// Dynamic Consistent Hashing Ring for auto-partitioning
 pub struct ShardRouter {
     nodes: RwLock<BTreeMap<String, String>>, // node_id -> node_address
@@ -144,6 +154,47 @@ impl ShardRouter {
             active_shards: ranges.len(),
             ranges,
         }
+    }
+
+    /// Compute minimal contiguous slot migration tasks to transition from `previous`
+    /// distribution to the router's current membership (cluster scale-out / scale-in auto-rebalance).
+    pub fn plan_rebalance(&self, previous: &ShardDistribution) -> Vec<SlotMigrationTask> {
+        let current = self.get_distribution();
+        if previous.ranges.is_empty() || current.ranges.is_empty() {
+            return Vec::new();
+        }
+        fn owner_in(dist: &ShardDistribution, slot: u16) -> Option<&str> {
+            dist.ranges
+                .iter()
+                .find(|r| slot >= r.start_slot && slot <= r.end_slot)
+                .map(|r| r.node_id.as_str())
+        }
+
+        let mut tasks: Vec<SlotMigrationTask> = Vec::new();
+        for slot in 0..TOTAL_SHARD_SLOTS {
+            let (Some(old_n), Some(new_n)) = (owner_in(previous, slot), owner_in(&current, slot))
+            else {
+                continue;
+            };
+            if old_n == new_n {
+                continue;
+            }
+            if let Some(last) = tasks.last_mut() {
+                if last.from_node == old_n && last.to_node == new_n && last.end_slot + 1 == slot {
+                    last.end_slot = slot;
+                    last.slot_count += 1;
+                    continue;
+                }
+            }
+            tasks.push(SlotMigrationTask {
+                start_slot: slot,
+                end_slot: slot,
+                slot_count: 1,
+                from_node: old_n.to_string(),
+                to_node: new_n.to_string(),
+            });
+        }
+        tasks
     }
 }
 

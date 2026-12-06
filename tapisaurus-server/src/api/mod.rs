@@ -3,6 +3,7 @@
 //! This module is the assembly point for all API submodules. Each route
 //! group lives in its own file, keeping responsibility boundaries clear.
 
+pub mod admin_security;
 pub mod auth;
 pub mod backup;
 pub mod cluster;
@@ -282,6 +283,27 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/users/{username}/password",
             put(auth::update_user_password),
+        )
+        .route("/v1/admin/rls", post(admin_security::register_rls_policy))
+        .route(
+            "/v1/admin/rls/{collection}",
+            get(admin_security::get_rls_policy).delete(admin_security::delete_rls_policy),
+        )
+        .route(
+            "/v1/admin/keys/status",
+            get(admin_security::key_ring_status),
+        )
+        .route(
+            "/v1/admin/keys/rotate",
+            post(admin_security::rotate_master_key),
+        )
+        .route(
+            "/v1/admin/keys/encrypt",
+            post(admin_security::encrypt_with_keyring),
+        )
+        .route(
+            "/v1/admin/keys/decrypt",
+            post(admin_security::decrypt_with_keyring),
         )
         .layer(axum_middleware::from_fn(middleware::rbac_admin_middleware))
         .layer(axum_middleware::from_fn_with_state(

@@ -13,6 +13,86 @@ pub fn parse_query(input: &str) -> Result<Statement, String> {
 
     let upper = trimmed.to_uppercase();
 
+    // 0a. Materialized Views: CREATE / REFRESH / DROP MATERIALIZED VIEW
+    if upper.starts_with("CREATE MATERIALIZED VIEW ") {
+        let rest = trimmed["CREATE MATERIALIZED VIEW ".len()..].trim();
+        let rest_no_if = if rest.to_uppercase().starts_with("IF NOT EXISTS ") {
+            rest["IF NOT EXISTS ".len()..].trim()
+        } else {
+            rest
+        };
+        let rest_upper = rest_no_if.to_uppercase();
+        let as_pos = rest_upper.find(" AS ").ok_or_else(|| {
+            "Expected 'CREATE MATERIALIZED VIEW <name> AS <SELECT ...>'".to_string()
+        })?;
+        let view_name = rest_no_if[..as_pos]
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+            .to_string();
+        let query_sql = rest_no_if[as_pos + 4..]
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_string();
+        if view_name.is_empty() || query_sql.is_empty() {
+            return Err("Materialized view name and SELECT query cannot be empty".to_string());
+        }
+        return Ok(Statement::CreateMaterializedView {
+            name: view_name,
+            query_sql,
+        });
+    }
+    if upper.starts_with("REFRESH MATERIALIZED VIEW ") {
+        let view_name = trimmed["REFRESH MATERIALIZED VIEW ".len()..]
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+            .to_string();
+        return Ok(Statement::RefreshMaterializedView { name: view_name });
+    }
+    if upper.starts_with("DROP MATERIALIZED VIEW ") {
+        let rest = trimmed["DROP MATERIALIZED VIEW ".len()..].trim();
+        let rest_no_if = if rest.to_uppercase().starts_with("IF EXISTS ") {
+            rest["IF EXISTS ".len()..].trim()
+        } else {
+            rest
+        };
+        let view_name = rest_no_if
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+            .to_string();
+        return Ok(Statement::DropMaterializedView { name: view_name });
+    }
+
+    // 0b. DML with `RETURNING * | col1, col2` (INSERT / UPDATE / DELETE ... RETURNING ...)
+    if upper.starts_with("INSERT ") || upper.starts_with("UPDATE ") || upper.starts_with("DELETE ")
+    {
+        if let Some(ret_pos) = crate::cte_window::find_top_level_keyword_pub(trimmed, "RETURNING") {
+            let base_sql = trimmed[..ret_pos].trim();
+            let ret_slice = trimmed[ret_pos + "RETURNING".len()..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let returning_cols: Vec<String> = ret_slice
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            let inner = parse_query(base_sql)?;
+            return Ok(Statement::DmlReturning {
+                inner: Box::new(inner),
+                returning_cols,
+            });
+        }
+    }
+
     // 0. EXPLAIN / EXPLAIN ANALYZE query execution plan
     if upper.starts_with("EXPLAIN") {
         let mut rest = trimmed[7..].trim();
