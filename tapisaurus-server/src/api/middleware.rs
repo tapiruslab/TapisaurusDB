@@ -132,7 +132,7 @@ pub async fn cors_middleware(req: Request<Body>, next: Next) -> Response {
         .unwrap_or_default();
 
     let allowed_origin_env = std::env::var("TAPISAURUS_ALLOWED_ORIGINS").unwrap_or_else(|_| {
-        "https://tapirusdb.com,http://127.0.0.1:27018,http://localhost:27018,http://localhost:27020"
+        "https://tapirusdb.com,https://memory.tapirusdb.com,http://127.0.0.1:27018,http://localhost:27018,http://localhost:27020"
             .to_string()
     });
     let allowed_origins: Vec<&str> = allowed_origin_env.split(',').collect();
@@ -164,7 +164,9 @@ pub async fn cors_middleware(req: Request<Body>, next: Next) -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Accept"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, X-Tenant-Id, X-Correlation-Id, Traceparent",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,

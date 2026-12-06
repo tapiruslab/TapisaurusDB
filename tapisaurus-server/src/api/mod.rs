@@ -12,6 +12,7 @@ pub mod collections;
 pub mod graph;
 pub mod health;
 pub mod hyper;
+pub mod memory;
 pub mod metrics;
 pub mod middleware;
 pub mod specialized;
@@ -291,6 +292,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/v1/bitemporal/{collection}/{id}",
             delete(cdc_bitemporal::bitemporal_delete),
         )
+        .route("/v1/memory/upsert", post(memory::memory_upsert))
+        .route("/v1/memory/upsert/batch", post(memory::memory_upsert_batch))
         .layer(axum_middleware::from_fn(middleware::rbac_write_middleware))
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
