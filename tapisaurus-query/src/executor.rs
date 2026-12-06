@@ -52,6 +52,8 @@ pub struct DatabaseContext {
     tapirsync_registry: Arc<tapisaurus_core::TapirSyncRegistry>,
     ast_cache: Arc<crate::cache::PreparedAstCache>,
     materialized_views: DashMap<String, String>,
+    cdc_log: Arc<tapisaurus_core::DurableCdcLog>,
+    bitemporal: Arc<tapisaurus_core::BitemporalStore>,
 }
 
 impl Default for DatabaseContext {
@@ -91,6 +93,8 @@ impl Default for DatabaseContext {
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
             materialized_views: DashMap::new(),
+            cdc_log: Arc::new(tapisaurus_core::DurableCdcLog::new(None)),
+            bitemporal: Arc::new(tapisaurus_core::BitemporalStore::new(None)),
         }
     }
 }
@@ -119,7 +123,7 @@ impl DatabaseContext {
             bus: Arc::new(ChangeStreamBus::new()),
             raft,
             shards,
-            storage: Some(storage),
+            storage: Some(storage.clone()),
             tx_manager: Arc::new(tapisaurus_core::transaction::mvcc::TransactionManager::new()),
             active_txns: DashMap::new(),
             vector_indexes: DashMap::new(),
@@ -138,6 +142,8 @@ impl DatabaseContext {
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
             materialized_views: DashMap::new(),
+            cdc_log: Arc::new(tapisaurus_core::DurableCdcLog::new(Some(storage.clone()))),
+            bitemporal: Arc::new(tapisaurus_core::BitemporalStore::new(Some(storage))),
         };
         ctx.recover_from_storage()?;
         Ok(ctx)
@@ -163,7 +169,7 @@ impl DatabaseContext {
             bus: Arc::new(ChangeStreamBus::new()),
             raft,
             shards,
-            storage: Some(storage),
+            storage: Some(storage.clone()),
             tx_manager: Arc::new(tapisaurus_core::transaction::mvcc::TransactionManager::new()),
             active_txns: DashMap::new(),
             vector_indexes: DashMap::new(),
@@ -182,6 +188,8 @@ impl DatabaseContext {
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
             materialized_views: DashMap::new(),
+            cdc_log: Arc::new(tapisaurus_core::DurableCdcLog::new(Some(storage.clone()))),
+            bitemporal: Arc::new(tapisaurus_core::BitemporalStore::new(Some(storage))),
         };
 
         ctx.recover_from_storage()?;
@@ -206,7 +214,7 @@ impl DatabaseContext {
             bus: Arc::new(ChangeStreamBus::new()),
             raft,
             shards,
-            storage: Some(storage),
+            storage: Some(storage.clone()),
             tx_manager: Arc::new(tapisaurus_core::transaction::mvcc::TransactionManager::new()),
             active_txns: DashMap::new(),
             vector_indexes: DashMap::new(),
@@ -225,6 +233,8 @@ impl DatabaseContext {
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
             materialized_views: DashMap::new(),
+            cdc_log: Arc::new(tapisaurus_core::DurableCdcLog::new(Some(storage.clone()))),
+            bitemporal: Arc::new(tapisaurus_core::BitemporalStore::new(Some(storage))),
         };
 
         let _ = ctx.recover_from_storage();
@@ -250,7 +260,7 @@ impl DatabaseContext {
             bus: Arc::new(ChangeStreamBus::new()),
             raft,
             shards,
-            storage: Some(storage),
+            storage: Some(storage.clone()),
             tx_manager: Arc::new(tapisaurus_core::transaction::mvcc::TransactionManager::new()),
             active_txns: DashMap::new(),
             vector_indexes: DashMap::new(),
@@ -269,6 +279,8 @@ impl DatabaseContext {
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
             ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
             materialized_views: DashMap::new(),
+            cdc_log: Arc::new(tapisaurus_core::DurableCdcLog::new(Some(storage.clone()))),
+            bitemporal: Arc::new(tapisaurus_core::BitemporalStore::new(Some(storage))),
         };
 
         let _ = ctx.recover_from_storage();
@@ -458,6 +470,12 @@ impl DatabaseContext {
                     }
                 }
             }
+
+            // 11. Recover persisted Durable CDC Log & Consumer Group Offsets
+            let _ = self.cdc_log.recover_from_storage()?;
+
+            // 12. Recover persisted SQL:2011 Bitemporal version chains & table metadata
+            let _ = self.bitemporal.recover_from_storage()?;
         }
         Ok(())
     }
@@ -465,6 +483,21 @@ impl DatabaseContext {
     /// Access the real-time Change Stream broadcast bus
     pub fn change_stream_bus(&self) -> Arc<ChangeStreamBus> {
         self.bus.clone()
+    }
+
+    /// Access the durable, WAL-backed CDC Log & Consumer Group tracker
+    pub fn cdc_log(&self) -> Arc<tapisaurus_core::DurableCdcLog> {
+        self.cdc_log.clone()
+    }
+
+    /// Access the SQL:2011 Bitemporal version store
+    pub fn bitemporal(&self) -> Arc<tapisaurus_core::BitemporalStore> {
+        self.bitemporal.clone()
+    }
+
+    /// Explicitly enable SQL:2011 System + Valid Time versioning on a collection
+    pub fn enable_bitemporal(&self, collection: &str) {
+        self.bitemporal.enable_collection(collection);
     }
 
     /// Access the Raft consensus engine
@@ -2574,11 +2607,16 @@ impl DatabaseContext {
 
                 let has_subscribers = self.bus.subscriber_count() > 0;
                 let has_raft_peers = !self.raft.list_peers().is_empty();
-                let docs_for_events = if has_subscribers || has_raft_peers {
-                    Some(documents.clone())
-                } else {
-                    None
-                };
+                let record_bitemporal =
+                    self.bitemporal.is_collection_enabled(&collection) || documents.len() <= 256;
+                let record_cdc_full =
+                    documents.len() <= 256 || !self.cdc_log.list_groups().is_empty();
+                let docs_for_events =
+                    if has_subscribers || has_raft_peers || record_bitemporal || record_cdc_full {
+                        Some(documents.clone())
+                    } else {
+                        None
+                    };
 
                 let inserted_ids = if documents.len() > 1 {
                     col.insert_many(documents).map_err(|e| e.to_string())?
@@ -2592,8 +2630,37 @@ impl DatabaseContext {
 
                 let mut ids = Vec::with_capacity(inserted_ids.len());
                 if let Some(docs_clone) = docs_for_events {
-                    for (id, doc_clone) in inserted_ids.into_iter().zip(docs_clone) {
+                    let mut cdc_batch = if record_cdc_full && inserted_ids.len() > 1 {
+                        Vec::with_capacity(inserted_ids.len())
+                    } else {
+                        Vec::new()
+                    };
+                    let single_row = inserted_ids.len() == 1;
+                    for (id, mut doc_clone) in inserted_ids.into_iter().zip(docs_clone) {
                         let id_str = id.as_str().to_string();
+                        doc_clone.id = id;
+                        if record_bitemporal {
+                            self.bitemporal.record_upsert(
+                                &collection,
+                                doc_clone.clone(),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        if record_cdc_full {
+                            if single_row {
+                                self.cdc_log.append(
+                                    &collection,
+                                    tapisaurus_core::OperationType::Insert,
+                                    &id_str,
+                                    None,
+                                    Some(doc_clone.clone()),
+                                );
+                            } else {
+                                cdc_batch.push((id_str.clone(), None, Some(doc_clone.clone())));
+                            }
+                        }
                         if has_raft_peers {
                             let doc_val = serde_json::to_value(&doc_clone).ok();
                             let _ = self.raft.propose(format!("INSERT {collection}"), doc_val);
@@ -2603,6 +2670,13 @@ impl DatabaseContext {
                                 .publish(ChangeEvent::insert(&collection, doc_clone));
                         }
                         ids.push(id_str);
+                    }
+                    if !cdc_batch.is_empty() {
+                        self.cdc_log.append_batch(
+                            &collection,
+                            tapisaurus_core::OperationType::Insert,
+                            cdc_batch,
+                        );
                     }
                 } else {
                     for id in inserted_ids {
@@ -2754,14 +2828,23 @@ impl DatabaseContext {
                     }
                 }
 
-                let matching_ids: Vec<String> = matching_docs
-                    .into_iter()
-                    .map(|d| d.id.as_str().to_string())
-                    .collect();
-
-                let count = matching_ids.len() as u64;
-                for id in matching_ids {
+                let count = matching_docs.len() as u64;
+                for before_doc in matching_docs {
+                    let id = before_doc.id.as_str().to_string();
                     if col.delete_by_id(&id).is_ok() {
+                        self.bitemporal.record_delete(
+                            &collection,
+                            &id,
+                            Some(before_doc.clone()),
+                            None,
+                        );
+                        self.cdc_log.append(
+                            &collection,
+                            tapisaurus_core::OperationType::Delete,
+                            &id,
+                            Some(before_doc),
+                            None,
+                        );
                         let _ = self.raft.propose(
                             format!("DELETE {collection}"),
                             Some(serde_json::json!({ "id": id })),
@@ -2809,7 +2892,8 @@ impl DatabaseContext {
                         updates_map.insert(k.clone(), v.clone());
                     }
 
-                    let mut candidate_doc = col.find_by_id(&id).map_err(|e| e.to_string())?;
+                    let before_doc = col.find_by_id(&id).map_err(|e| e.to_string())?;
+                    let mut candidate_doc = before_doc.clone();
                     for (k, v) in &updates {
                         if let Value::String(s) = v {
                             let trimmed_s = s.trim();
@@ -2863,6 +2947,22 @@ impl DatabaseContext {
                     });
                     if res.is_ok() {
                         let updated_doc = col.find_by_id(&id).ok();
+                        if let Some(ref after_doc) = updated_doc {
+                            self.bitemporal.record_upsert(
+                                &collection,
+                                after_doc.clone(),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        self.cdc_log.append(
+                            &collection,
+                            tapisaurus_core::OperationType::Update,
+                            &id,
+                            Some(before_doc),
+                            updated_doc.clone(),
+                        );
                         let doc_val = updated_doc
                             .as_ref()
                             .and_then(|d| serde_json::to_value(d).ok());
@@ -3351,6 +3451,68 @@ impl DatabaseContext {
                     }
                     other => self.execute(other),
                 }
+            }
+            Statement::CreateBitemporalCollection { name, schema } => {
+                let col = self.get_or_create_collection(&name);
+                if let Some(rel_schema) = schema {
+                    for col_def in &rel_schema.columns {
+                        if col_def.is_unique && !col_def.is_primary_key {
+                            let _ = col.create_secondary_index(&col_def.name, true);
+                        }
+                    }
+                    col.set_relational_schema(rel_schema);
+                }
+                self.bitemporal.enable_collection(&name);
+                Ok(QueryResult::Success(format!(
+                    "Bitemporal collection '{name}' created WITH SYSTEM VERSIONING"
+                )))
+            }
+            Statement::EnableSystemVersioning { collection } => {
+                let _ = self.get_or_create_collection(&collection);
+                self.bitemporal.enable_collection(&collection);
+                Ok(QueryResult::Success(format!(
+                    "SQL:2011 system versioning enabled on '{collection}'"
+                )))
+            }
+            Statement::TemporalFind {
+                collection,
+                system_time,
+                valid_time,
+                filter,
+                sort_by,
+                limit,
+            } => {
+                let versions = self.bitemporal.query(&collection, system_time, valid_time);
+                let mut docs: Vec<Document> = versions
+                    .into_iter()
+                    .map(|v| v.to_annotated_document())
+                    .filter(|doc| filter.as_ref().map(|f| f.matches(doc)).unwrap_or(true))
+                    .collect();
+                if let Some((ref field, dir)) = sort_by {
+                    docs.sort_by(|a, b| {
+                        let va = a.get_nested(field);
+                        let vb = b.get_nested(field);
+                        let ord = match (va, vb) {
+                            (Some(Value::Integer(x)), Some(Value::Integer(y))) => x.cmp(y),
+                            (Some(Value::Float(x)), Some(Value::Float(y))) => {
+                                x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                            (Some(Value::String(x)), Some(Value::String(y))) => x.cmp(y),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            _ => std::cmp::Ordering::Equal,
+                        };
+                        if dir < 0 {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    });
+                }
+                if let Some(lim) = limit {
+                    docs.truncate(lim);
+                }
+                Ok(QueryResult::Documents(docs))
             }
             Statement::Set { key, value } => Ok(QueryResult::Success(format!(
                 "SET {key} = '{value}' acknowledged"

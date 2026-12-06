@@ -194,6 +194,19 @@ pub async fn insert_document(
     let doc_clone = doc.clone();
     match col.insert(doc) {
         Ok(id) => {
+            let mut stored_doc = doc_clone.clone();
+            stored_doc.id = id.clone();
+            state
+                .db
+                .bitemporal()
+                .record_upsert(&name, stored_doc.clone(), None, None, None);
+            state.db.cdc_log().append(
+                &name,
+                tapisaurus_core::OperationType::Insert,
+                id.as_str(),
+                None,
+                Some(stored_doc),
+            );
             let doc_val = serde_json::to_value(&doc_clone).ok();
             let _ =
                 super::cluster::replicate_raft_quorum(&state, format!("INSERT {name}"), doc_val)
@@ -309,8 +322,20 @@ pub async fn delete_document(
     }
 
     let col = state.db.get_or_create_collection(&name);
+    let before_doc = col.find_by_id(&id).ok();
     match col.delete_by_id(&id) {
         Ok(_) => {
+            state
+                .db
+                .bitemporal()
+                .record_delete(&name, &id, before_doc.clone(), None);
+            state.db.cdc_log().append(
+                &name,
+                tapisaurus_core::OperationType::Delete,
+                &id,
+                before_doc,
+                None,
+            );
             let _ = state.db.raft().propose(
                 format!("DELETE {name}"),
                 Some(serde_json::json!({ "id": id })),
@@ -378,12 +403,24 @@ pub async fn update_document_put(
     doc.id = DocumentId::from(id.clone());
 
     let col = state.db.get_or_create_collection(&name);
+    let before_doc = col.find_by_id(&id).ok();
     let res = col.update_by_id(&id, |existing| {
         *existing = doc.clone();
     });
 
     match res {
         Ok(updated) => {
+            state
+                .db
+                .bitemporal()
+                .record_upsert(&name, updated.clone(), None, None, None);
+            state.db.cdc_log().append(
+                &name,
+                tapisaurus_core::OperationType::Update,
+                &id,
+                before_doc,
+                Some(updated.clone()),
+            );
             let _ = state.db.raft().propose(
                 format!("UPDATE {name}"),
                 serde_json::to_value(&updated).ok(),
@@ -425,6 +462,7 @@ pub async fn update_document_patch(
     };
 
     let col = state.db.get_or_create_collection(&name);
+    let before_doc = col.find_by_id(&id).ok();
     let mut diff = BTreeMap::new();
 
     let res = col.update_by_id(&id, |doc| {
@@ -475,6 +513,17 @@ pub async fn update_document_patch(
 
     match res {
         Ok(updated) => {
+            state
+                .db
+                .bitemporal()
+                .record_upsert(&name, updated.clone(), None, None, None);
+            state.db.cdc_log().append(
+                &name,
+                tapisaurus_core::OperationType::Update,
+                &id,
+                before_doc,
+                Some(updated.clone()),
+            );
             let _ = state.db.raft().propose(
                 format!("UPDATE {name}"),
                 serde_json::to_value(&updated).ok(),

@@ -21,6 +21,7 @@
 //! - Fast reads (cached, indexed, like PostgreSQL)
 
 pub mod arc_cache;
+pub mod bitemporal;
 pub mod codecs;
 pub mod columnar;
 pub mod compaction;

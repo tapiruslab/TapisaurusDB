@@ -435,6 +435,30 @@ pub enum Statement {
         inner: Box<Statement>,
         returning_cols: Vec<String>,
     },
+    /// `CREATE TABLE <name> (...) WITH SYSTEM VERSIONING`
+    CreateBitemporalCollection {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<tapisaurus_core::RelationalSchema>,
+    },
+    /// `ALTER TABLE <name> ADD SYSTEM VERSIONING`
+    EnableSystemVersioning {
+        collection: String,
+    },
+    /// SQL:2011 Bitemporal query: `SELECT * FROM <col> FOR SYSTEM_TIME ... FOR VALID_TIME ...`
+    TemporalFind {
+        collection: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_time: Option<tapisaurus_core::TemporalPredicate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_time: Option<tapisaurus_core::TemporalPredicate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort_by: Option<(String, i8)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     BeginTransaction,
     CommitTransaction,
     RollbackTransaction,

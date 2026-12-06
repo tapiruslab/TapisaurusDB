@@ -55,6 +55,10 @@ pub use document::{
 };
 pub use error::{TapisaurusError, TapisaurusResult};
 pub use search::{InvertedIndex, SearchResult};
+pub use storage::bitemporal::{
+    extract_valid_time_bounds, parse_temporal_timestamp, BitemporalStore, BitemporalVersion,
+    TemporalPredicate, BITEMPORAL_INFINITY,
+};
 pub use storage::codecs::{
     decode_dict_codes, decode_f64_alp, decode_int64_dod, encode_dict_codes, encode_f64_alp,
     encode_int64_dod,
@@ -77,7 +81,10 @@ pub use storage::spatial::{
 pub use storage::timeseries::{
     TimeBucketRow, TimeSeriesTable, DEFAULT_TS_CHUNK_SIZE, TIMESERIES_BINARY_MAGIC,
 };
-pub use stream::{ChangeEvent, ChangeStreamBus, OperationType};
+pub use stream::{
+    ChangeEvent, ChangeStreamBus, ConsumerGroupLag, ConsumerGroupState, DurableCdcLog,
+    DurableCdcRecord, OperationType,
+};
 pub use tapirsync::{
     TapirSyncAck, TapirSyncBundle, TapirSyncHlc, TapirSyncPeerStatus, TapirSyncRecord,
     TapirSyncRegistry, TapirSyncStatusSummary, TAPIRSYNC_PROTOCOL_VERSION, TAPIRSYNC_WIRE_MAGIC,

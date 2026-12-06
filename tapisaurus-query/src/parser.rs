@@ -168,8 +168,32 @@ pub fn parse_query(input: &str) -> Result<Statement, String> {
     }
 
     if upper.starts_with("CREATE TABLE ") {
+        if let Some(pos) = upper.find("WITH SYSTEM VERSIONING") {
+            let clean_ddl = trimmed[..pos].trim();
+            if let Some((name, schema)) = crate::ddl::parse_create_table_ddl(clean_ddl) {
+                return Ok(Statement::CreateBitemporalCollection { name, schema });
+            }
+            // Fallback for `CREATE TABLE name WITH SYSTEM VERSIONING` without column list
+            let mut rest = clean_ddl[13..].trim().trim_end_matches(';').trim();
+            if rest.to_uppercase().starts_with("IF NOT EXISTS ") {
+                rest = rest[14..].trim();
+            }
+            let name = crate::ddl::normalize_table_ident(rest);
+            if !name.is_empty() {
+                return Ok(Statement::CreateBitemporalCollection { name, schema: None });
+            }
+        }
         if let Some((name, schema)) = crate::ddl::parse_create_table_ddl(trimmed) {
             return Ok(Statement::CreateCollection { name, schema });
+        }
+    }
+
+    if upper.starts_with("ALTER TABLE ") && upper.contains("ADD SYSTEM VERSIONING") {
+        let rest = trimmed[12..].trim();
+        let table_raw = rest.split_whitespace().next().unwrap_or("");
+        let collection = crate::ddl::normalize_table_ident(table_raw);
+        if !collection.is_empty() {
+            return Ok(Statement::EnableSystemVersioning { collection });
         }
     }
 
@@ -606,9 +630,85 @@ fn parse_select_query(input: &str) -> Result<Statement, String> {
     let mut traverse = None;
     let mut sort_by = None;
     let mut joins = Vec::new();
+    let mut system_time: Option<tapisaurus_core::TemporalPredicate> = None;
+    let mut valid_time: Option<tapisaurus_core::TemporalPredicate> = None;
+
+    let read_temporal_arg = |tokens: &[&str], idx: &mut usize| -> Result<i64, String> {
+        if *idx >= tokens.len() {
+            return Err("Expected temporal timestamp literal".to_string());
+        }
+        let first = tokens[*idx];
+        *idx += 1;
+        // Handle quoted timestamp with space, e.g. '2026-03-15 14:00:00'
+        let combined = if (first.starts_with('\'') && !first[1..].ends_with('\''))
+            || (first.starts_with('"') && !first[1..].ends_with('"'))
+        {
+            if *idx < tokens.len() {
+                let second = tokens[*idx];
+                *idx += 1;
+                format!("{first} {second}")
+            } else {
+                first.to_string()
+            }
+        } else {
+            first.to_string()
+        };
+        tapisaurus_core::parse_temporal_timestamp(&combined)
+    };
 
     while i < tokens.len() {
         let token_upper = tokens[i].to_uppercase();
+
+        if token_upper == "FOR" && i + 1 < tokens.len() {
+            let axis = tokens[i + 1].to_uppercase();
+            if axis == "SYSTEM_TIME" || axis == "VALID_TIME" || axis == "APPLICATION_TIME" {
+                i += 2;
+                let pred = if i + 1 < tokens.len()
+                    && tokens[i].eq_ignore_ascii_case("AS")
+                    && tokens[i + 1].eq_ignore_ascii_case("OF")
+                {
+                    i += 2;
+                    let ts = read_temporal_arg(&tokens, &mut i)?;
+                    tapisaurus_core::TemporalPredicate::AsOf(ts)
+                } else if i < tokens.len() && tokens[i].eq_ignore_ascii_case("BETWEEN") {
+                    i += 1;
+                    let start = read_temporal_arg(&tokens, &mut i)?;
+                    if i < tokens.len() && tokens[i].eq_ignore_ascii_case("AND") {
+                        i += 1;
+                    } else {
+                        return Err("Expected AND in FOR ... BETWEEN <start> AND <end>".to_string());
+                    }
+                    let end = read_temporal_arg(&tokens, &mut i)?;
+                    tapisaurus_core::TemporalPredicate::Between(start, end)
+                } else if i < tokens.len() && tokens[i].eq_ignore_ascii_case("FROM") {
+                    i += 1;
+                    let start = read_temporal_arg(&tokens, &mut i)?;
+                    if i < tokens.len() && tokens[i].eq_ignore_ascii_case("TO") {
+                        i += 1;
+                    } else {
+                        return Err("Expected TO in FOR ... FROM <start> TO <end>".to_string());
+                    }
+                    let end = read_temporal_arg(&tokens, &mut i)?;
+                    tapisaurus_core::TemporalPredicate::Between(start, end)
+                } else if i < tokens.len()
+                    && tokens[i].trim_end_matches(';').eq_ignore_ascii_case("ALL")
+                {
+                    i += 1;
+                    tapisaurus_core::TemporalPredicate::All
+                } else {
+                    return Err(format!(
+                        "Expected AS OF, BETWEEN, FROM ... TO, or ALL after FOR {axis}"
+                    ));
+                };
+
+                if axis == "SYSTEM_TIME" {
+                    system_time = Some(pred);
+                } else {
+                    valid_time = Some(pred);
+                }
+                continue;
+            }
+        }
 
         if token_upper == "WHERE" {
             i += 1;
@@ -617,7 +717,7 @@ fn parse_select_query(input: &str) -> Result<Statement, String> {
                 let next_upper = tokens[i].to_uppercase();
                 if [
                     "LIMIT", "SKIP", "OFFSET", "ORDER", "VECTOR", "TRAVERSE", "JOIN", "INNER",
-                    "LEFT",
+                    "LEFT", "FOR",
                 ]
                 .contains(&next_upper.as_str())
                 {
@@ -854,6 +954,17 @@ fn parse_select_query(input: &str) -> Result<Statement, String> {
         } else {
             i += 1;
         }
+    }
+
+    if system_time.is_some() || valid_time.is_some() {
+        return Ok(Statement::TemporalFind {
+            collection,
+            system_time,
+            valid_time,
+            filter,
+            sort_by,
+            limit,
+        });
     }
 
     if is_distinct {

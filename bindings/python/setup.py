@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="tapisaurus",
-    version="0.4.0",
+    version="0.5.0",
     description="Official Python SDK for TapisaurusDB — The Universal High-Performance Multi-Model Database Engine",
     author="Ahmad Faiz",
     author_email="faiz@tapirusdb.com",

@@ -6,6 +6,7 @@
 pub mod admin_security;
 pub mod auth;
 pub mod backup;
+pub mod cdc_bitemporal;
 pub mod cluster;
 pub mod collections;
 pub mod graph;
@@ -173,6 +174,20 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(specialized::spatial_hybrid),
         )
         .route("/v1/tapirsync/status", get(tapirsync::tapirsync_status))
+        .route("/v1/cdc/stream", get(cdc_bitemporal::cdc_poll_stream))
+        .route("/v1/cdc/groups", get(cdc_bitemporal::cdc_list_groups))
+        .route(
+            "/v1/cdc/groups/{group}/lag",
+            get(cdc_bitemporal::cdc_group_lag),
+        )
+        .route(
+            "/v1/bitemporal/{collection}/query",
+            post(cdc_bitemporal::bitemporal_query),
+        )
+        .route(
+            "/v1/bitemporal/{collection}/history/{id}",
+            get(cdc_bitemporal::bitemporal_history),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::client_auth_middleware,
@@ -263,6 +278,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/backup/create", post(backup::backup_create))
         .route("/v1/system/compact", post(collections::system_compact))
+        .route("/v1/cdc/ack", post(cdc_bitemporal::cdc_ack_offset))
+        .route(
+            "/v1/bitemporal/{collection}/enable",
+            post(cdc_bitemporal::bitemporal_enable),
+        )
+        .route(
+            "/v1/bitemporal/{collection}/upsert",
+            post(cdc_bitemporal::bitemporal_upsert),
+        )
+        .route(
+            "/v1/bitemporal/{collection}/{id}",
+            delete(cdc_bitemporal::bitemporal_delete),
+        )
         .layer(axum_middleware::from_fn(middleware::rbac_write_middleware))
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
@@ -293,6 +321,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/v1/admin/keys/status",
             get(admin_security::key_ring_status),
         )
+        .route("/v1/cdc/compact", post(cdc_bitemporal::cdc_compact))
         .route(
             "/v1/admin/keys/rotate",
             post(admin_security::rotate_master_key),
