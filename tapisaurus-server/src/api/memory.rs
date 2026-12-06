@@ -101,8 +101,7 @@ fn apply_single_memory_upsert(
     let sys_ts = parse_opt_ts(req.sys_ts.as_ref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let valid_from =
         parse_opt_ts(req.valid_from.as_ref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let valid_to =
-        parse_opt_ts(req.valid_to.as_ref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let valid_to = parse_opt_ts(req.valid_to.as_ref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let Some(obj) = req.document.as_object() else {
         return Err((
@@ -401,7 +400,9 @@ mod tests {
     fn test_state() -> Arc<AppState> {
         Arc::new(AppState {
             db: Arc::new(DatabaseContext::new()),
-            auth: Arc::new(AuthManager::new("test-secret-key-32-chars-minimum!!".to_string())),
+            auth: Arc::new(AuthManager::new(
+                "test-secret-key-32-chars-minimum!!".to_string(),
+            )),
             user_store: Arc::new(UserStore::new()),
             backup_schedule: Arc::new(RwLock::new(BackupScheduleConfig::default())),
             geo_replication: Arc::new(GeoReplicationEngine::new("local".to_string())),
@@ -413,8 +414,8 @@ mod tests {
     fn memory_upsert_updates_all_four_models_atomically() {
         let state = test_state();
 
-        let make_req = |rate: &str, valid_from: &str, valid_to: &str, vec_val: f32| {
-            MemoryUpsertRequest {
+        let make_req =
+            |rate: &str, valid_from: &str, valid_to: &str, vec_val: f32| MemoryUpsertRequest {
                 collection: "tenuk_docs".to_string(),
                 id: Some("pol-travel-test".to_string()),
                 document: serde_json::json!({
@@ -449,8 +450,7 @@ mod tests {
                     weight: Some(1.0),
                     properties: None,
                 }]),
-            }
-        };
+            };
 
         // v1 insert
         let r1 = apply_single_memory_upsert(
