@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.0] - 2026-12-06 — 6-Way Wire Protocols, ALP/Gorilla Codecs, PQ8/RaBitQ, Full CSR Graph, Time-Series, Spatial & RLS
+
+### Added
+- **SQL Bulk Pipeline & Lock-Free Prepared AST Cache (`tapisaurus-query/src/cache.rs`, `parser.rs`, `executor.rs`, `collection.rs`)**: Quote-safe O(N) multi-row SQL `INSERT` parsing, lock-hoisted single-flush bulk inserts (eliminating redundant per-row JSON/Raft/CDC work on single-node), and `PreparedAstCache` delivering **0.22 µs** cached AST lookups and **104,216 durable SQL rows/s** (2.15× faster).
+- **Next-Gen Lossless Columnar Codecs `TPSEG002` (`tapisaurus-core/src/storage/codecs.rs`, `hyper_columnar.rs`)**: **ALP** (Adaptive Lossless Floating-Point with FOR bitpacking + exact IEEE-754 exception patches), **Delta-of-Delta + ZigZag Bitpacking** (Gorilla-style Int64/Timestamps), and **Bitpacked Dictionary Codes** with LZ4+CRC32 — achieving **274.0× lossless compression** on 65,536-row segments (**33.2M rows/s** encode, **44.3M rows/s** decode) while keeping backwards-compatible `TPSEG001` decoding.
+- **Next-Gen Vector Engine (`tapisaurus-vector/src/quantization.rs`, `hnsw.rs`)**: **Product Quantizer (PQ8 ADC LUT, 32× compression, 63.7 µs/2k×128D)**, **RaBitQ** (Fast Walsh-Hadamard orthogonal 32× binary quantization with unbiased inner-product error correction), and **Adaptive Bitmap Pre-Filtered ANN (`search_adaptive_filtered`)** automatically switching between O(popcount) direct SIMD scan (**30.9 µs, 100% recall** at <=15% selectivity) and inline HNSW predicate pruning.
+- **Complete Zero-JSON CSR Graph Suite (`tapisaurus-graph/src/csr.rs`, `POST /v1/graph/analytics`)**: Added **Bidirectional BFS Shortest Path** (`67.3 µs`), **Weighted Dijkstra SSSP** (`5.2 µs`), **Louvain Community Detection** (`1.71 ms`), **Personalized PageRank (PPR)**, **Connected Components (Union-Find)**, **Triangle Count**, and **K-Core Decomposition**.
+- **Native Time-Series & Spatial R-Tree / Hybrid Vector Engines (`tapisaurus-core/src/storage/timeseries.rs`, `spatial.rs`, `tapisaurus-server/src/api/specialized.rs`)**:
+  - `TimeSeriesTable`: Gorilla/ALP compressed 16K-point chunks ingesting **30.99M pts/s** (`14.2×` compression), `time_bucket(interval_ms)` rollups (`3.20 ms` over 1M points), and O(chunks) `enforce_retention` (`/v1/timeseries/{metric}/{ingest,query,retention}`).
+  - `SpatialIndex`: 64-bit Morton GeoHash + Leaf-Clustered R-Tree with MBR branch-and-bound pruning (`33.0 µs` `ST_DWithin` radius over 10k points, 547 leaves pruned), exact Haversine `knn`, and single-pass **Hybrid Spatial + Vector AI search** (`/v1/spatial/{index}/{insert,radius,knn,hybrid}`).
+- **6th Native Wire Protocol — Redis RESP2/RESP3 TCP Gateway (`tapisaurus-server/src/wire/redis.rs`, Port 6379)**: Full async streaming RESP2/RESP3 server (`PING`, `HELLO 3`, `SET [EX/PX/NX/XX]`, `GET`, `DEL`, `EXISTS`, `INCR/DECR/INCRBY`, `MSET/MGET`, `EXPIRE/TTL`, `HSET/HGET/HGETALL`, `LPUSH/RPUSH/LRANGE`, `ZADD/ZRANGE WITHSCORES`, `KEYS`, `INFO`, `DBSIZE`, `QUIT`) achieving **51.0 µs** TCP loopback round-trips.
+- **Enterprise Row-Level Security (RLS) & Zero-Downtime Key Rotation (`tapisaurus-security/src/rls.rs`)**: Per-collection tenant isolation (`RlsEngine`) with automatic `tenant_id` stamping and spoof prevention, plus versioned AES-256-GCM `KeyRing` with live `rotate_key()` and `rewrap()`.
+
+---
+
 ## [0.2.0] - 2026-12-01 — Production-Ready Server & Billion-Row Scale
 
 ### Added

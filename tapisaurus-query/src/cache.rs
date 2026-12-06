@@ -3,7 +3,9 @@
 //! Delivers sub-millisecond (< 0.1ms) repeated query performance by caching
 //! execution results and AST parse trees with automatic invalidation on collection writes.
 
+use crate::ast::Statement;
 use crate::executor::QueryResult;
+use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +157,66 @@ impl QueryCache {
 impl Default for QueryCache {
     fn default() -> Self {
         Self::new(1000, Duration::from_secs(60))
+    }
+}
+
+/// Lock-free Prepared AST Cache bypassing tokenization & parsing on repeated SQL/TapisaurusQL queries.
+#[derive(Debug, Clone)]
+pub struct PreparedAstCache {
+    entries: Arc<DashMap<String, Statement>>,
+    max_capacity: usize,
+    hits: Arc<AtomicU64>,
+    misses: Arc<AtomicU64>,
+}
+
+impl PreparedAstCache {
+    pub fn new(max_capacity: usize) -> Self {
+        Self {
+            entries: Arc::new(DashMap::with_capacity(max_capacity.min(4096))),
+            max_capacity: max_capacity.max(64),
+            hits: Arc::new(AtomicU64::new(0)),
+            misses: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Return a cached parsed `Statement` or parse & insert it atomically.
+    pub fn parse_or_cached(&self, sql: &str) -> Result<Statement, String> {
+        if let Some(stmt) = self.entries.get(sql) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(stmt.clone());
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let parsed = crate::parser::parse_query(sql)?;
+        // Avoid caching massive multi-row INSERT payloads (> 4 KB) to keep cache memory bounded
+        if sql.len() <= 4096 {
+            if self.entries.len() >= self.max_capacity {
+                self.entries.clear();
+            }
+            self.entries.insert(sql.to_string(), parsed.clone());
+        }
+        Ok(parsed)
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Default for PreparedAstCache {
+    fn default() -> Self {
+        Self::new(2048)
     }
 }
 

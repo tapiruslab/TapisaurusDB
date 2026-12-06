@@ -1381,36 +1381,50 @@ fn parse_insert_query(input: &str) -> Result<Statement, String> {
             Vec::new()
         };
 
-        // Support single or multiple value groups: VALUES (1, 'a'), (2, 'b')
+        // Support single or multiple value groups: VALUES (1, 'a'), (2, 'b') in O(N) quote-safe pass
         let mut docs = Vec::new();
-        let mut remaining = after_values;
-        while let Some(open) = remaining.find('(') {
-            if let Some(close) = remaining[open..].find(')') {
-                let close_idx = open + close;
-                let inner = &remaining[open + 1..close_idx];
-                let val_strs = split_list_outside_quotes(inner);
-                let mut doc = Document::new();
-                if !cols.is_empty() {
-                    for (idx, col) in cols.iter().enumerate() {
-                        if let Some(val_str) = val_strs.get(idx) {
-                            doc.set(col.as_str(), parse_literal(val_str));
-                        }
-                    }
-                } else {
-                    for (idx, val_str) in val_strs.iter().enumerate() {
-                        doc.set(format!("field_{idx}"), parse_literal(val_str));
-                    }
-                }
-                docs.push(doc);
-                remaining = remaining[close_idx + 1..].trim();
-                if remaining.starts_with(',') {
-                    remaining = remaining[1..].trim();
-                } else {
-                    break;
-                }
-            } else {
+        let bytes = after_values.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b'(' {
                 break;
             }
+            let tuple_start = pos + 1;
+            pos += 1;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut depth = 1usize;
+            while pos < bytes.len() && depth > 0 {
+                match bytes[pos] {
+                    b'\'' if !in_dq => in_sq = !in_sq,
+                    b'"' if !in_sq => in_dq = !in_dq,
+                    b'(' if !in_sq && !in_dq => depth += 1,
+                    b')' if !in_sq && !in_dq => depth -= 1,
+                    _ => {}
+                }
+                pos += 1;
+            }
+            if depth != 0 {
+                return Err("Unclosed '(' in INSERT VALUES tuple".to_string());
+            }
+            let inner = &after_values[tuple_start..pos - 1];
+            let val_strs = split_list_outside_quotes(inner);
+            let mut doc = Document::new();
+            if !cols.is_empty() {
+                for (idx, col) in cols.iter().enumerate() {
+                    if let Some(val_str) = val_strs.get(idx) {
+                        doc.set(col.as_str(), parse_literal(val_str));
+                    }
+                }
+            } else {
+                for (idx, val_str) in val_strs.iter().enumerate() {
+                    doc.set(format!("field_{idx}"), parse_literal(val_str));
+                }
+            }
+            docs.push(doc);
         }
         if docs.is_empty() {
             return Err("Expected at least one value tuple in VALUES (...)".to_string());

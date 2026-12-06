@@ -22,12 +22,16 @@ pub use distance::{
     cosine_distance, dot_product_distance, euclidean_distance, manhattan_distance, normalize,
     normalize_in_place, squared_euclidean_distance, DistanceMetric,
 };
-pub use hnsw::{ConcurrentHnswIndex, HnswConfig, HnswIndex, IdBitset, VectorSearchResult};
+pub use hnsw::{
+    AdaptiveFilterStrategy, ConcurrentHnswIndex, HnswConfig, HnswIndex, IdBitset,
+    VectorSearchResult,
+};
 pub use ivf_emeans::{
     fit_emeans_centroids, IvfClusterDiskMeta, IvfEmeansConfig, IvfEmeansIndex, IVF_EMEANS_MAGIC,
 };
 pub use quantization::{
-    BinaryQuantizedVector, BinaryQuantizer, QuantizationType, QuantizedVector, ScalarQuantizer,
+    BinaryQuantizedVector, BinaryQuantizer, PqAdcTable, PqCode, ProductQuantizer, QuantizationType,
+    QuantizedVector, RaBitQQuantizer, RaBitQVector, ScalarQuantizer,
 };
 
 /// Database version

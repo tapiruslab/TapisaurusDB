@@ -12,6 +12,7 @@ pub mod health;
 pub mod hyper;
 pub mod metrics;
 pub mod middleware;
+pub mod specialized;
 pub mod studio;
 pub mod tapirsync;
 pub mod vector;
@@ -146,6 +147,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/graph/shortest_path", get(graph::shortest_path))
         .route("/v1/graph/stats", get(graph::graph_stats))
         .route("/v1/graph/rag", post(graph::graph_rag_query))
+        .route("/v1/graph/analytics", post(graph::graph_analytics))
         .route("/v1/hyper", get(hyper::list_hyper_tables))
         .route("/v1/hyper/{table}/stats", get(hyper::hyper_table_stats))
         .route(
@@ -155,6 +157,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/hyper/{table}/group-by",
             post(hyper::group_by_hyper_table),
+        )
+        .route(
+            "/v1/timeseries/{metric}/query",
+            post(specialized::timeseries_query),
+        )
+        .route(
+            "/v1/spatial/{index}/radius",
+            post(specialized::spatial_radius),
+        )
+        .route("/v1/spatial/{index}/knn", post(specialized::spatial_knn))
+        .route(
+            "/v1/spatial/{index}/hybrid",
+            post(specialized::spatial_hybrid),
         )
         .route("/v1/tapirsync/status", get(tapirsync::tapirsync_status))
         .layer(axum_middleware::from_fn_with_state(
@@ -233,6 +248,18 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/graph/edges", post(graph::create_edge))
         .route("/v1/hyper/{table}/ingest", post(hyper::ingest_hyper_batch))
         .route("/v1/hyper/{table}", delete(hyper::drop_hyper_table))
+        .route(
+            "/v1/timeseries/{metric}/ingest",
+            post(specialized::timeseries_ingest),
+        )
+        .route(
+            "/v1/timeseries/{metric}/retention",
+            post(specialized::timeseries_retention),
+        )
+        .route(
+            "/v1/spatial/{index}/insert",
+            post(specialized::spatial_insert),
+        )
         .route("/v1/backup/create", post(backup::backup_create))
         .route("/v1/system/compact", post(collections::system_compact))
         .layer(axum_middleware::from_fn(middleware::rbac_write_middleware))

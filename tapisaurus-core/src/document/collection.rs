@@ -489,6 +489,13 @@ impl Collection {
 
         let evicted_to_disk = self.storage.is_some()
             && (self.documents.len() as u64) < self.doc_count.load(Ordering::Relaxed);
+        let has_secondary_indexes = !self.secondary_indexes.is_empty();
+        let has_legacy_indexes = !self.indexes.read().is_empty();
+        let htap_opt = self.htap_table.read().clone();
+        let track_cache = self.config.max_memory_documents.is_some();
+        let col_prefix = format!("doc:{}:", self.config.name);
+        let mut batch_count = 0u64;
+        let mut batch_size = 0u64;
 
         for doc in docs {
             let size = doc.size_bytes();
@@ -512,7 +519,9 @@ impl Collection {
 
             if evicted_to_disk {
                 if let Some(storage) = &self.storage {
-                    let key = format!("doc:{}:{}", self.config.name, id_str).into_bytes();
+                    let mut key = Vec::with_capacity(col_prefix.len() + id_str.len());
+                    key.extend_from_slice(col_prefix.as_bytes());
+                    key.extend_from_slice(id_str.as_bytes());
                     if let Ok(Some(_)) = storage.get(&key) {
                         return Err(TapisaurusError::DuplicateKey {
                             collection: self.config.name.clone(),
@@ -523,17 +532,22 @@ impl Collection {
                 }
             }
 
-            for idx_entry in self.secondary_indexes.iter() {
-                idx_entry.value().check_unique(&doc)?;
+            if has_secondary_indexes {
+                for idx_entry in self.secondary_indexes.iter() {
+                    idx_entry.value().check_unique(&doc)?;
+                }
+                for idx_entry in self.secondary_indexes.iter() {
+                    idx_entry.value().insert(&doc);
+                }
             }
-
-            for idx_entry in self.secondary_indexes.iter() {
-                idx_entry.value().insert(&doc);
+            if has_legacy_indexes {
+                self.update_indexes_insert(&doc);
             }
-            self.update_indexes_insert(&doc);
 
             let doc_text = extract_doc_text(&doc);
-            self.text_index.index_document(&id_str, &doc_text);
+            if !doc_text.is_empty() {
+                self.text_index.index_document(&id_str, &doc_text);
+            }
 
             if let Some(ttl_val) = doc.get("_ttl").or_else(|| doc.get("ttl")) {
                 if let Some(secs) = ttl_val.as_i64() {
@@ -544,19 +558,28 @@ impl Collection {
             }
 
             if self.storage.is_some() {
-                let key = format!("doc:{}:{}", self.config.name, id_str).into_bytes();
+                let mut key = Vec::with_capacity(col_prefix.len() + id_str.len());
+                key.extend_from_slice(col_prefix.as_bytes());
+                key.extend_from_slice(id_str.as_bytes());
                 let val = super::binary::SlottedBinaryCodec::encode(&doc)?;
                 storage_kv.push((key, val));
             }
 
-            self.cache_tracker.touch(&id_str);
-            if let Some(ref htap) = *self.htap_table.read() {
+            if track_cache {
+                self.cache_tracker.touch(&id_str);
+            }
+            if let Some(ref htap) = htap_opt {
                 let _ = htap.write().append_delta_row(Self::doc_to_htap_json(&doc));
             }
             self.documents.insert(id_str, doc);
-            self.doc_count.fetch_add(1, Ordering::Relaxed);
-            self.total_size.fetch_add(size as u64, Ordering::Relaxed);
+            batch_count += 1;
+            batch_size += size as u64;
             ids.push(id);
+        }
+
+        if batch_count > 0 {
+            self.doc_count.fetch_add(batch_count, Ordering::Relaxed);
+            self.total_size.fetch_add(batch_size, Ordering::Relaxed);
         }
 
         if let Some(storage) = &self.storage {

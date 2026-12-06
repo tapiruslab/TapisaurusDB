@@ -55,6 +55,10 @@ pub use document::{
 };
 pub use error::{TapisaurusError, TapisaurusResult};
 pub use search::{InvertedIndex, SearchResult};
+pub use storage::codecs::{
+    decode_dict_codes, decode_f64_alp, decode_int64_dod, encode_dict_codes, encode_f64_alp,
+    encode_int64_dod,
+};
 pub use storage::columnar::{
     ColumnData, ColumnDataType, ColumnZoneMap, ColumnarBatch, ColumnarSchema, ColumnarStripe,
     HtapColumnarTable, ZonePredicateOp,
@@ -64,8 +68,12 @@ pub use storage::engine::{
 };
 pub use storage::hyper_columnar::{
     HyperAggResult, HyperColumnarTable, PackedColumn, PackedRowGroup, PackedZoneMap,
-    SegmentMetadata, DEFAULT_ROW_GROUP_SIZE, HYPER_SEGMENT_MAGIC,
+    SegmentMetadata, DEFAULT_ROW_GROUP_SIZE, HYPER_SEGMENT_MAGIC, HYPER_SEGMENT_MAGIC_V2,
 };
+pub use storage::spatial::{
+    encode_geohash_u64, haversine_meters, BoundingBox, SpatialHit, SpatialIndex, SpatialPoint,
+};
+pub use storage::timeseries::{TimeBucketRow, TimeSeriesTable, DEFAULT_TS_CHUNK_SIZE};
 pub use stream::{ChangeEvent, ChangeStreamBus, OperationType};
 pub use tapirsync::{
     TapirSyncAck, TapirSyncBundle, TapirSyncHlc, TapirSyncPeerStatus, TapirSyncRecord,

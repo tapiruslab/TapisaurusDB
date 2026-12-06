@@ -11,12 +11,14 @@
 pub mod audit;
 pub mod auth;
 pub mod encryption;
+pub mod rls;
 pub mod tls;
 pub mod user_store;
 
 pub use audit::{AuditAction, AuditEvent, AuditLogger};
 pub use auth::{AuthManager, Claims, Role};
 pub use encryption::{Cipher, EncryptedData};
+pub use rls::{KeyRing, RlsEngine, RlsPolicy, TenantContext, VersionedCiphertext};
 pub use tls::{
     create_rustls_server_config, create_rustls_server_config_with_provider,
     generate_self_signed_cert, load_pem_cert_and_key, TlsCryptoEngine,

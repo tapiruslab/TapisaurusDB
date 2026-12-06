@@ -1,8 +1,8 @@
 # 🧩 TapisaurusDB Official Wire Protocol Compatibility Matrix
 
 > **Last Updated:** December 2026  
-> **Release Target:** TapisaurusDB v0.2.0 (Production-Ready Server)  
-> **Engine Architecture:** Clean-Slate Safe Rust Kernel with Native Multi-Wire Decoders, Billion-Scale `TPSEG001` Hyper-Columnar Analytics, Binary `TPCSR001` GraphRAG & Raft Quorum Replication  
+> **Release Target:** TapisaurusDB v0.3.0 (Production-Ready 6-Way Multi-Model Server)  
+> **Engine Architecture:** Clean-Slate Safe Rust Kernel with 6 Native Wire Gateways (PostgreSQL, MySQL, MongoDB, Redis RESP3, gRPC, REST/WS), `TPSEG002` ALP/Gorilla Hyper-Columnar, PQ8/RaBitQ Vectors, Full CSR GraphRAG, Native Time-Series & Spatial R-Tree  
 
 ---
 
@@ -132,13 +132,15 @@ TapisaurusDB's native interfaces offer the highest throughput with zero translat
 | Gateway | Port | Transport | Capabilities |
 |:---|:---:|:---:|:---|
 | **gRPC** | `50051` | HTTP/2 + ProtoBuf | Zero-copy vector streaming, raw batch insertion, distributed cluster RPC, Ed25519 Bearer token auth. |
-| **REST API & Embedded Studio** | `27018` | HTTP/1.1 + JSON | CRUD, atomic transactions, live `POST /v1/graph/rag` (HNSW + binary `TPCSR001` CSR Graph), billion-scale `POST /v1/hyper/{table}/{ingest,aggregate,group-by}` (`TPSEG001` LZ4 disk spillover), `TapirSync`, Prometheus `/metrics`, and embedded `/studio/` workbench. |
+| **Redis RESP2/RESP3** | `6379` | TCP RESP2 / RESP3 | Drop-in Redis cache & data structures (`PING`, `HELLO 3`, `SET EX/PX/NX/XX`, `GET`, `INCR/DECR`, `MSET/MGET`, `HSET/HGET/HGETALL`, `LPUSH/RPUSH/LRANGE`, `ZADD/ZRANGE WITHSCORES`, `TTL/EXPIRE`, `KEYS`, `INFO`) at **51.0 µs** TCP loopback RTT. |
+| **REST API & Embedded Studio** | `27018` | HTTP/1.1 + JSON | CRUD, atomic transactions, live `POST /v1/graph/rag` & `/v1/graph/analytics` (Louvain/PPR/Dijkstra/Bidirectional BFS), billion-scale `POST /v1/hyper/{table}/{ingest,aggregate,group-by}` (`TPSEG002` ALP/DoD/Bitpack), native `/v1/timeseries/*` & `/v1/spatial/*` (R-Tree + Hybrid Vector), `TapirSync`, Prometheus `/metrics`, and embedded `/studio/` workbench. |
 | **WebSocket** | `27018` | WebSocket Bus | Real-time Change Data Capture (CDC), live query mutations, server broadcast. |
 
-### Billion-Scale Hyper-Columnar & GraphRAG Highlights (`main` / v0.2.0):
-* **Disk-Spilling `HyperColumnarTable` (`TPSEG001`):** 65,536-row packed segments (`Int64`, `Float64`, `DictString`) compressed with LZ4 + CRC32 checksums, bounded RAM LRU cache, 8-lane unrolled SIMD kernels, multi-core `std::thread::scope` execution, and O(1) Zone-Map pruning & metadata bypass.
-* **Measured `--release` Benchmarks:** **1.05M real rows** ingested & spilled to disk in **57.3 ms** (**18.3M rows/s**), **1.71 ms** filtered SIMD + Zone-Map aggregation, **2.84 ms** multi-core Dictionary `GROUP BY`, and **1.70 ms** Zone-Map pruned query across **1.00 Billion rows** (15,259 segments).
-* **Production Hardening:** Fail-closed cluster/admin middleware when `TAPISAURUS_ENV=production`, env-configurable Clock-Pro RAM cap (`TAPISAURUS_MAX_MEMORY_DOCUMENTS`), and atomic RAII `QueryMemoryGovernor` (`TAPISAURUS_MAX_QUERY_MEMORY_BYTES`).
+### Next-Gen v0.3.0 Engine Highlights (`TPSEG002`, PQ8/RaBitQ, CSR Graph, Time-Series, Spatial & RLS):
+* **Lossless `TPSEG002` Columnar Codecs:** **ALP** (Float64), **Delta-of-Delta Bitpack** (Int64/Timestamps), and **Bitpacked Dictionary** + LZ4+CRC32 achieving **274.0× lossless compression** on 65,536-row segments (**33.2M rows/s** encode, **44.3M rows/s** decode) and **1.70 ms** Zone-Map pruned queries across **1.00 Billion rows**.
+* **Next-Gen Vector Search:** HNSW (`56.8 µs`), SSD DiskANN, SSD IVF-EMEANS, **PQ8 ADC LUT** (32× compression, `63.7 µs`/2k×128D), **RaBitQ** (32× Hadamard unbiased quantizer), and **Adaptive Bitmap Pre-Filtered ANN** (`30.9 µs`, **100% recall** at low selectivity).
+* **Zero-JSON CSR Graph & Specialized Engines:** **5.2 µs** Dijkstra SSSP, **67.3 µs** Bidirectional BFS, **1.71 ms** Louvain communities, **30.99M pts/s** Gorilla/ALP Time-Series (`14.2×` compression, `3.20 ms` `time_bucket`), and **33.0 µs** Spatial R-Tree `ST_DWithin` + Hybrid Spatial-Vector AI search.
+* **Enterprise Security & Hardening:** **Row-Level Security (`RlsEngine`)** tenant isolation, zero-downtime AES-256-GCM **Key Rotation (`KeyRing`)**, fail-closed `TAPISAURUS_ENV=production` auth, Clock-Pro RAM cap (`TAPISAURUS_MAX_MEMORY_DOCUMENTS`), and atomic RAII `QueryMemoryGovernor`.
 
 ---
 

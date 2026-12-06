@@ -41,6 +41,8 @@ pub struct DatabaseContext {
         DashMap<String, Arc<parking_lot::RwLock<tapisaurus_vector::IvfEmeansIndex>>>,
     htap_tables: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HtapColumnarTable>>>,
     hyper_tables: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HyperColumnarTable>>>,
+    timeseries_tables: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::TimeSeriesTable>>>,
+    spatial_indexes: DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::SpatialIndex>>>,
     query_memory_governor: Arc<tapisaurus_core::QueryMemoryGovernor>,
     deterministic_sequencer: Arc<tapisaurus_core::DeterministicSequencer>,
     graph_store: Arc<parking_lot::RwLock<tapisaurus_graph::GraphStore>>,
@@ -48,6 +50,7 @@ pub struct DatabaseContext {
     collection_stats: DashMap<String, crate::optimizer::TableStatistics>,
     wasm_registry: Arc<tapisaurus_core::WasmUdfRegistry>,
     tapirsync_registry: Arc<tapisaurus_core::TapirSyncRegistry>,
+    ast_cache: Arc<crate::cache::PreparedAstCache>,
 }
 
 impl Default for DatabaseContext {
@@ -76,6 +79,8 @@ impl Default for DatabaseContext {
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
             hyper_tables: DashMap::new(),
+            timeseries_tables: DashMap::new(),
+            spatial_indexes: DashMap::new(),
             query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
@@ -83,6 +88,7 @@ impl Default for DatabaseContext {
             collection_stats: DashMap::new(),
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
+            ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
         }
     }
 }
@@ -119,6 +125,8 @@ impl DatabaseContext {
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
             hyper_tables: DashMap::new(),
+            timeseries_tables: DashMap::new(),
+            spatial_indexes: DashMap::new(),
             query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
@@ -126,6 +134,7 @@ impl DatabaseContext {
             collection_stats: DashMap::new(),
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
+            ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
         };
         ctx.recover_from_storage()?;
         Ok(ctx)
@@ -159,6 +168,8 @@ impl DatabaseContext {
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
             hyper_tables: DashMap::new(),
+            timeseries_tables: DashMap::new(),
+            spatial_indexes: DashMap::new(),
             query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
@@ -166,6 +177,7 @@ impl DatabaseContext {
             collection_stats: DashMap::new(),
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
+            ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
         };
 
         ctx.recover_from_storage()?;
@@ -198,6 +210,8 @@ impl DatabaseContext {
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
             hyper_tables: DashMap::new(),
+            timeseries_tables: DashMap::new(),
+            spatial_indexes: DashMap::new(),
             query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
@@ -205,6 +219,7 @@ impl DatabaseContext {
             collection_stats: DashMap::new(),
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new("node_1")),
+            ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
         };
 
         let _ = ctx.recover_from_storage();
@@ -238,6 +253,8 @@ impl DatabaseContext {
             ivf_emeans_indexes: DashMap::new(),
             htap_tables: DashMap::new(),
             hyper_tables: DashMap::new(),
+            timeseries_tables: DashMap::new(),
+            spatial_indexes: DashMap::new(),
             query_memory_governor: Arc::new(tapisaurus_core::QueryMemoryGovernor::from_env()),
             deterministic_sequencer,
             graph_store: Arc::new(parking_lot::RwLock::new(tapisaurus_graph::GraphStore::new())),
@@ -245,6 +262,7 @@ impl DatabaseContext {
             collection_stats: DashMap::new(),
             wasm_registry: Arc::new(tapisaurus_core::WasmUdfRegistry::new()),
             tapirsync_registry: Arc::new(tapisaurus_core::TapirSyncRegistry::new(node_id)),
+            ast_cache: Arc::new(crate::cache::PreparedAstCache::default()),
         };
 
         let _ = ctx.recover_from_storage();
@@ -731,16 +749,71 @@ impl DatabaseContext {
         &self.htap_tables
     }
 
-    /// Access billion-scale `HyperColumnarTable` (`TPSEG001`) analytical tables
+    /// Access billion-scale `HyperColumnarTable` (`TPSEG001`/`TPSEG002`) analytical tables
     pub fn hyper_tables(
         &self,
     ) -> &DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::HyperColumnarTable>>> {
         &self.hyper_tables
     }
 
+    /// Access native Gorilla/ALP compressed `TimeSeriesTable` metrics.
+    pub fn timeseries_tables(
+        &self,
+    ) -> &DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::TimeSeriesTable>>> {
+        &self.timeseries_tables
+    }
+
+    /// Get or create a native `TimeSeriesTable` by metric name.
+    pub fn get_or_create_timeseries(
+        &self,
+        metric: &str,
+    ) -> Arc<parking_lot::RwLock<tapisaurus_core::TimeSeriesTable>> {
+        self.timeseries_tables
+            .entry(metric.to_string())
+            .or_insert_with(|| {
+                Arc::new(parking_lot::RwLock::new(
+                    tapisaurus_core::TimeSeriesTable::new(metric),
+                ))
+            })
+            .clone()
+    }
+
+    /// Access native R-Tree + GeoHash `SpatialIndex` maps.
+    pub fn spatial_indexes(
+        &self,
+    ) -> &DashMap<String, Arc<parking_lot::RwLock<tapisaurus_core::SpatialIndex>>> {
+        &self.spatial_indexes
+    }
+
+    /// Get or create a native R-Tree `SpatialIndex` by name.
+    pub fn get_or_create_spatial_index(
+        &self,
+        name: &str,
+    ) -> Arc<parking_lot::RwLock<tapisaurus_core::SpatialIndex>> {
+        self.spatial_indexes
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                Arc::new(parking_lot::RwLock::new(
+                    tapisaurus_core::SpatialIndex::new(name),
+                ))
+            })
+            .clone()
+    }
+
     /// Access the RAII query memory governor preventing OOM on massive analytical requests
     pub fn query_memory_governor(&self) -> Arc<tapisaurus_core::QueryMemoryGovernor> {
         self.query_memory_governor.clone()
+    }
+
+    /// Access the lock-free Prepared AST Cache.
+    pub fn ast_cache(&self) -> Arc<crate::cache::PreparedAstCache> {
+        self.ast_cache.clone()
+    }
+
+    /// Parse (via Prepared AST Cache) and execute a SQL / TapisaurusQL query string.
+    pub fn execute_sql_cached(&self, sql: &str) -> Result<QueryResult, String> {
+        let stmt = self.ast_cache.parse_or_cached(sql)?;
+        self.execute(stmt)
     }
 
     /// Get or create a disk-spilling `HyperColumnarTable` (`TPSEG001`) for billion-scale analytics.
@@ -2392,12 +2465,22 @@ impl DatabaseContext {
                 mut documents,
             } => {
                 let col = self.get_or_create_collection(&collection);
-                for doc in &mut documents {
-                    // Execute any sandboxed WebAssembly triggers registered on this collection
-                    self.wasm_registry.apply_triggers(&collection, doc)?;
+                let has_triggers = self.wasm_registry.has_triggers(&collection);
+                if has_triggers {
+                    for doc in &mut documents {
+                        // Execute any sandboxed WebAssembly triggers registered on this collection
+                        self.wasm_registry.apply_triggers(&collection, doc)?;
+                    }
                 }
 
-                let docs_for_events = documents.clone();
+                let has_subscribers = self.bus.subscriber_count() > 0;
+                let has_raft_peers = !self.raft.list_peers().is_empty();
+                let docs_for_events = if has_subscribers || has_raft_peers {
+                    Some(documents.clone())
+                } else {
+                    None
+                };
+
                 let inserted_ids = if documents.len() > 1 {
                     col.insert_many(documents).map_err(|e| e.to_string())?
                 } else {
@@ -2409,13 +2492,23 @@ impl DatabaseContext {
                 };
 
                 let mut ids = Vec::with_capacity(inserted_ids.len());
-                for (id, doc_clone) in inserted_ids.into_iter().zip(docs_for_events) {
-                    let id_str = id.as_str().to_string();
-                    let doc_val = serde_json::to_value(&doc_clone).ok();
-                    let _ = self.raft.propose(format!("INSERT {collection}"), doc_val);
-                    self.bus
-                        .publish(ChangeEvent::insert(&collection, doc_clone));
-                    ids.push(id_str);
+                if let Some(docs_clone) = docs_for_events {
+                    for (id, doc_clone) in inserted_ids.into_iter().zip(docs_clone) {
+                        let id_str = id.as_str().to_string();
+                        if has_raft_peers {
+                            let doc_val = serde_json::to_value(&doc_clone).ok();
+                            let _ = self.raft.propose(format!("INSERT {collection}"), doc_val);
+                        }
+                        if has_subscribers {
+                            self.bus
+                                .publish(ChangeEvent::insert(&collection, doc_clone));
+                        }
+                        ids.push(id_str);
+                    }
+                } else {
+                    for id in inserted_ids {
+                        ids.push(id.as_str().to_string());
+                    }
                 }
                 Ok(QueryResult::Inserted(ids))
             }

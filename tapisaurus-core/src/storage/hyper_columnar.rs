@@ -22,8 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use super::columnar::ZonePredicateOp;
 
-/// Magic header for compact binary LZ4-compressed `PackedRowGroup` disk segments.
+/// Magic header for legacy `TPSEG001` LZ4-compressed `PackedRowGroup` disk segments.
 pub const HYPER_SEGMENT_MAGIC: &[u8; 8] = b"TPSEG001";
+
+/// Magic header for next-gen `TPSEG002` ALP + Delta-of-Delta + Bitpacked Dict + LZ4 segments.
+pub const HYPER_SEGMENT_MAGIC_V2: &[u8; 8] = b"TPSEG002";
 
 /// Default row-group chunk size (65,536 rows — fits cleanly in L2/L3 cache).
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 65_536;
@@ -241,9 +244,11 @@ impl PackedRowGroup {
             .collect()
     }
 
-    /// Serialize to compact binary `TPSEG001` format with LZ4 compression & CRC32 checksum.
+    /// Serialize to compact binary `TPSEG002` format using **ALP** (Float64),
+    /// **Delta-of-Delta Bitpack** (Int64), **Bitpacked Dictionary** (DictString),
+    /// LZ4 framing, and CRC32 checksum.
     pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut raw = Vec::with_capacity(self.row_count * 16);
+        let mut raw = Vec::with_capacity(self.row_count * 4 + 64);
         raw.extend_from_slice(&self.segment_id.to_le_bytes());
         raw.extend_from_slice(&(self.row_count as u64).to_le_bytes());
         raw.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
@@ -254,31 +259,28 @@ impl PackedRowGroup {
             raw.extend_from_slice(name_bytes);
             match col {
                 PackedColumn::Int64(vals) => {
-                    raw.push(1u8);
-                    raw.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-                    for &v in vals {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
+                    raw.push(11u8); // DoD + ZigZag Bitpack
+                    let enc = super::codecs::encode_int64_dod(vals);
+                    raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(&enc);
                 }
                 PackedColumn::Float64(vals) => {
-                    raw.push(2u8);
-                    raw.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-                    for &v in vals {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                    }
+                    raw.push(12u8); // ALP + FOR Bitpack
+                    let enc = super::codecs::encode_f64_alp(vals);
+                    raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(&enc);
                 }
                 PackedColumn::DictString { dict, codes } => {
-                    raw.push(3u8);
+                    raw.push(13u8); // Dictionary + Bitpacked codes
                     raw.extend_from_slice(&(dict.len() as u32).to_le_bytes());
                     for s in dict {
                         let sb = s.as_bytes();
                         raw.extend_from_slice(&(sb.len() as u32).to_le_bytes());
                         raw.extend_from_slice(sb);
                     }
-                    raw.extend_from_slice(&(codes.len() as u32).to_le_bytes());
-                    for &c in codes {
-                        raw.extend_from_slice(&c.to_le_bytes());
-                    }
+                    let enc = super::codecs::encode_dict_codes(codes);
+                    raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(&enc);
                 }
             }
         }
@@ -286,26 +288,28 @@ impl PackedRowGroup {
         let compressed = lz4_flex::compress_prepend_size(&raw);
         let crc = crc32fast::hash(&compressed);
         let mut out = Vec::with_capacity(12 + compressed.len());
-        out.extend_from_slice(HYPER_SEGMENT_MAGIC);
+        out.extend_from_slice(HYPER_SEGMENT_MAGIC_V2);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&compressed);
         Ok(out)
     }
 
-    /// Decode and CRC32-verify a `TPSEG001` binary segment.
+    /// Decode and CRC32-verify a `TPSEG002` (ALP/DoD/Bitpack) or legacy `TPSEG001` binary segment.
     pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 12 || &bytes[..8] != HYPER_SEGMENT_MAGIC {
-            return Err("Invalid TPSEG001 segment header".to_string());
+        if bytes.len() < 12
+            || (&bytes[..8] != HYPER_SEGMENT_MAGIC && &bytes[..8] != HYPER_SEGMENT_MAGIC_V2)
+        {
+            return Err("Invalid TPSEG001/TPSEG002 segment header".to_string());
         }
         let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let actual_crc = crc32fast::hash(&bytes[12..]);
         if expected_crc != actual_crc {
             return Err(format!(
-                "TPSEG001 CRC32 mismatch: expected {expected_crc:#x}, got {actual_crc:#x}"
+                "TPSEG CRC32 mismatch: expected {expected_crc:#x}, got {actual_crc:#x}"
             ));
         }
         let raw = lz4_flex::decompress_size_prepended(&bytes[12..])
-            .map_err(|e| format!("TPSEG001 LZ4 decompress failed: {e}"))?;
+            .map_err(|e| format!("TPSEG LZ4 decompress failed: {e}"))?;
 
         let mut pos = 0usize;
         let read_u32 = |pos: &mut usize| -> Result<u32, String> {
@@ -391,7 +395,47 @@ impl PackedRowGroup {
                     }
                     PackedColumn::DictString { dict, codes }
                 }
-                _ => return Err(format!("Unknown TPSEG001 column tag {tag}")),
+                11 => {
+                    let blen = read_u32(&mut pos)? as usize;
+                    if pos + blen > raw.len() {
+                        return Err("Truncated DoD Int64 column".into());
+                    }
+                    let vals = super::codecs::decode_int64_dod(&raw[pos..pos + blen])?;
+                    pos += blen;
+                    PackedColumn::Int64(vals)
+                }
+                12 => {
+                    let blen = read_u32(&mut pos)? as usize;
+                    if pos + blen > raw.len() {
+                        return Err("Truncated ALP Float64 column".into());
+                    }
+                    let vals = super::codecs::decode_f64_alp(&raw[pos..pos + blen])?;
+                    pos += blen;
+                    PackedColumn::Float64(vals)
+                }
+                13 => {
+                    let dlen = read_u32(&mut pos)? as usize;
+                    let mut dict = Vec::with_capacity(dlen);
+                    for _ in 0..dlen {
+                        let slen = read_u32(&mut pos)? as usize;
+                        if pos + slen > raw.len() {
+                            return Err("Truncated DictString entry".into());
+                        }
+                        dict.push(
+                            String::from_utf8(raw[pos..pos + slen].to_vec())
+                                .map_err(|e| format!("Invalid UTF-8 dict entry: {e}"))?,
+                        );
+                        pos += slen;
+                    }
+                    let blen = read_u32(&mut pos)? as usize;
+                    if pos + blen > raw.len() {
+                        return Err("Truncated bitpacked DictString codes".into());
+                    }
+                    let codes = super::codecs::decode_dict_codes(&raw[pos..pos + blen])?;
+                    pos += blen;
+                    PackedColumn::DictString { dict, codes }
+                }
+                _ => return Err(format!("Unknown TPSEG column tag {tag}")),
             };
             columns.insert(name, col);
         }

@@ -191,6 +191,23 @@ impl IdBitset {
         }
     }
 
+    /// Iterate over every set index in O(popcount) using hardware `trailing_zeros`.
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(w_idx, &word)| {
+            let base = w_idx * 64;
+            let mut rem = word;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    None
+                } else {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    Some(base + tz)
+                }
+            })
+        })
+    }
+
     /// Test if an index is present in O(1) without allocations or branching
     #[inline]
     pub fn contains(&self, idx: usize) -> bool {
@@ -214,6 +231,15 @@ impl IdBitset {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+}
+
+/// Strategy selected automatically by [`HnswIndex::search_adaptive_filtered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveFilterStrategy {
+    /// Low selectivity (<= 15% of corpus or small candidate set): direct SIMD scan over set bits (100% recall).
+    DirectBitsetSimdScan,
+    /// High selectivity (> 15%): inline predicate-pruned HNSW graph traversal.
+    InGraphHnswFiltered,
 }
 
 /// HNSW Vector Index
@@ -873,6 +899,65 @@ impl HnswIndex {
         bitset: &IdBitset,
     ) -> Vec<VectorSearchResult> {
         self.search_with_in_graph_filter(query, top_k, |idx, _id| bitset.contains(idx))
+    }
+
+    /// **Adaptive Bitmap Pre-Filtered ANN Search:**
+    ///
+    /// Inspects `bitset.len()` vs total active vectors to pick the mathematically optimal plan:
+    /// - When selectivity <= 15% (or `bitset.len() <= top_k * 8`), executes a direct SIMD scan
+    ///   strictly over the set bits (`iter_ones()`) for **100% exact recall** with zero wasted
+    ///   graph hops!
+    /// - When selectivity > 15%, executes inline predicate-pruned HNSW graph traversal.
+    pub fn search_adaptive_filtered(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        bitset: &IdBitset,
+    ) -> (Vec<VectorSearchResult>, AdaptiveFilterStrategy) {
+        if top_k == 0 || bitset.is_empty() || self.is_empty() {
+            return (Vec::new(), AdaptiveFilterStrategy::DirectBitsetSimdScan);
+        }
+        let active = self.len().max(1);
+        let allowed = bitset.len();
+        let use_direct = allowed * 100 <= active * 15 || allowed <= top_k.saturating_mul(8);
+
+        if use_direct {
+            let mut scored: Vec<(f32, usize)> = Vec::with_capacity(allowed);
+            for idx in bitset.iter_ones() {
+                if idx < self.nodes.len() && !self.deleted.contains(&idx) {
+                    let dist = self.dist(query, idx);
+                    scored.push((dist, idx));
+                }
+            }
+            if scored.len() > top_k {
+                scored.select_nth_unstable_by(top_k, |a, b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal)
+                });
+                scored.truncate(top_k);
+            }
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+            let results = scored
+                .into_iter()
+                .map(|(distance, idx)| {
+                    let similarity = match self.config.metric {
+                        DistanceMetric::Cosine => (1.0 - distance).clamp(-1.0, 1.0),
+                        DistanceMetric::DotProduct => -distance,
+                        DistanceMetric::Euclidean | DistanceMetric::Manhattan => {
+                            1.0 / (1.0 + distance.max(0.0))
+                        }
+                    };
+                    VectorSearchResult {
+                        id: self.nodes[idx].id.clone(),
+                        distance,
+                        similarity,
+                    }
+                })
+                .collect();
+            (results, AdaptiveFilterStrategy::DirectBitsetSimdScan)
+        } else {
+            let results = self.search_with_bitset(query, top_k, bitset);
+            (results, AdaptiveFilterStrategy::InGraphHnswFiltered)
+        }
     }
 
     /// Create an IdBitset from a collection of external string IDs

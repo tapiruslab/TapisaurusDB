@@ -1,6 +1,6 @@
 {
   "name": "tapisaurus",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Official Node.js, Bun, and TypeScript Client for TapisaurusDB — The AI-Native NoSQL Database",
   "main": "dist/index.js",
   "module": "dist/index.mjs",

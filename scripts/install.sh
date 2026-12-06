@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/tapiruslab/TapisaurusDB/main/scripts/install.sh | sh
 #
 # Optional environment variables:
-#   TAPISAURUS_VERSION=v0.2.0           Pin a specific release tag (default: latest)
+#   TAPISAURUS_VERSION=v0.3.0           Pin a specific release tag (default: latest)
 #   TAPISAURUS_INSTALL_DIR=/custom/bin  Override install directory
 #   TAPISAURUS_SKIP_VERIFY=1            Skip SHA-256 verification (not recommended)
 #

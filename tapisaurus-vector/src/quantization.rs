@@ -346,6 +346,329 @@ impl BinaryQuantizer {
     }
 }
 
+// ── Product Quantization (PQ8 with Subspace K-Means & O(1) ADC LUT) ───────────
+
+/// Compact PQ8 quantized code (1 byte per subspace -> 16x-64x memory reduction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqCode {
+    pub codes: Vec<u8>,
+}
+
+/// Precomputed Asymmetric Distance Computation (ADC) lookup table for a single query.
+///
+/// Scoring any `PqCode` requires only `M` byte-indexed table lookups and additions —
+/// zero floating-point multiplications per candidate!
+#[derive(Debug, Clone)]
+pub struct PqAdcTable {
+    pub num_subspaces: usize,
+    pub num_centroids: usize,
+    /// Flattened `[subspace * num_centroids + centroid_id]` squared L2 distance table.
+    pub distances: Vec<f32>,
+}
+
+impl PqAdcTable {
+    /// Compute approximate squared L2 distance between the query and a PQ-encoded vector.
+    #[inline]
+    pub fn distance_sq(&self, code: &PqCode) -> f32 {
+        let mut total = 0.0f32;
+        let k = self.num_centroids;
+        for (m, &c) in code.codes.iter().enumerate().take(self.num_subspaces) {
+            total += self.distances[m * k + c as usize];
+        }
+        total
+    }
+}
+
+/// Subspace Product Quantizer (PQ8) supporting 16x-64x vector compression and ADC lookup scoring.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductQuantizer {
+    pub dim: usize,
+    pub num_subspaces: usize,
+    pub sub_dim: usize,
+    pub num_centroids: usize,
+    /// Codebooks layout: `codebooks[m][c * sub_dim .. (c+1) * sub_dim]`
+    pub codebooks: Vec<Vec<f32>>,
+}
+
+impl ProductQuantizer {
+    /// Train a `ProductQuantizer` on `vectors` with `num_subspaces` (M) and `num_centroids` (K <= 256).
+    pub fn train(
+        vectors: &[Vec<f32>],
+        num_subspaces: usize,
+        num_centroids: usize,
+        iterations: usize,
+    ) -> Result<Self, String> {
+        if vectors.is_empty() {
+            return Err("Cannot train ProductQuantizer on empty dataset".into());
+        }
+        let dim = vectors[0].len();
+        if num_subspaces == 0 || !dim.is_multiple_of(num_subspaces) {
+            return Err(format!(
+                "Dimension {dim} must be divisible by num_subspaces {num_subspaces}"
+            ));
+        }
+        let k = num_centroids.clamp(1, 256).min(vectors.len());
+        let sub_dim = dim / num_subspaces;
+        let iters = iterations.max(1);
+        let mut codebooks = Vec::with_capacity(num_subspaces);
+
+        for m in 0..num_subspaces {
+            let offset = m * sub_dim;
+            // Deterministic farthest-first / uniform-stride seeding for reproducible codebooks
+            let mut centroids = vec![0.0f32; k * sub_dim];
+            let stride = (vectors.len() / k).max(1);
+            for c in 0..k {
+                let src = &vectors[(c * stride) % vectors.len()][offset..offset + sub_dim];
+                centroids[c * sub_dim..(c + 1) * sub_dim].copy_from_slice(src);
+            }
+
+            let mut sums = vec![0.0f32; k * sub_dim];
+            let mut counts = vec![0u32; k];
+
+            for _ in 0..iters {
+                sums.fill(0.0);
+                counts.fill(0);
+
+                for v in vectors {
+                    let sub = &v[offset..offset + sub_dim];
+                    let mut best_c = 0usize;
+                    let mut best_d = f32::INFINITY;
+                    for c in 0..k {
+                        let cent = &centroids[c * sub_dim..(c + 1) * sub_dim];
+                        let mut d = 0.0f32;
+                        for j in 0..sub_dim {
+                            let diff = sub[j] - cent[j];
+                            d += diff * diff;
+                        }
+                        if d < best_d {
+                            best_d = d;
+                            best_c = c;
+                        }
+                    }
+                    counts[best_c] += 1;
+                    let dst = &mut sums[best_c * sub_dim..(best_c + 1) * sub_dim];
+                    for j in 0..sub_dim {
+                        dst[j] += sub[j];
+                    }
+                }
+
+                for c in 0..k {
+                    if counts[c] > 0 {
+                        let inv = 1.0 / counts[c] as f32;
+                        let dst = &mut centroids[c * sub_dim..(c + 1) * sub_dim];
+                        let src = &sums[c * sub_dim..(c + 1) * sub_dim];
+                        for j in 0..sub_dim {
+                            dst[j] = src[j] * inv;
+                        }
+                    }
+                }
+            }
+            codebooks.push(centroids);
+        }
+
+        Ok(Self {
+            dim,
+            num_subspaces,
+            sub_dim,
+            num_centroids: k,
+            codebooks,
+        })
+    }
+
+    /// Encode a single vector into `M` compact `u8` centroid indices.
+    pub fn encode(&self, vector: &[f32]) -> PqCode {
+        let mut codes = Vec::with_capacity(self.num_subspaces);
+        for m in 0..self.num_subspaces {
+            let sub = &vector[m * self.sub_dim..(m + 1) * self.sub_dim];
+            let cb = &self.codebooks[m];
+            let mut best_c = 0u8;
+            let mut best_d = f32::INFINITY;
+            for c in 0..self.num_centroids {
+                let cent = &cb[c * self.sub_dim..(c + 1) * self.sub_dim];
+                let mut d = 0.0f32;
+                for j in 0..self.sub_dim {
+                    let diff = sub[j] - cent[j];
+                    d += diff * diff;
+                }
+                if d < best_d {
+                    best_d = d;
+                    best_c = c as u8;
+                }
+            }
+            codes.push(best_c);
+        }
+        PqCode { codes }
+    }
+
+    /// Build a reusable ADC lookup table for `query` in O(M * K * sub_dim).
+    pub fn build_adc_table(&self, query: &[f32]) -> PqAdcTable {
+        let mut distances = vec![0.0f32; self.num_subspaces * self.num_centroids];
+        for m in 0..self.num_subspaces {
+            let sub = &query[m * self.sub_dim..(m + 1) * self.sub_dim];
+            let cb = &self.codebooks[m];
+            let base = m * self.num_centroids;
+            for c in 0..self.num_centroids {
+                let cent = &cb[c * self.sub_dim..(c + 1) * self.sub_dim];
+                let mut d = 0.0f32;
+                for j in 0..self.sub_dim {
+                    let diff = sub[j] - cent[j];
+                    d += diff * diff;
+                }
+                distances[base + c] = d;
+            }
+        }
+        PqAdcTable {
+            num_subspaces: self.num_subspaces,
+            num_centroids: self.num_centroids,
+            distances,
+        }
+    }
+}
+
+// ── RaBitQ: Randomized Binary Quantization (SIGMOD 2024, 32x + Error Bound) ───
+
+/// RaBitQ quantized vector storing packed rotated sign bits + unbiased rescaling scalars.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaBitQVector {
+    /// Packed 1-bit sign codes of the Fast Walsh-Hadamard rotated unit vector.
+    pub bits: Vec<u64>,
+    /// Original Euclidean L2 norm `||x||_2`.
+    pub norm: f32,
+    /// Exact inner product `<o_bar, o>` between quantized lattice point and normalized rotated vector.
+    pub o_bar_dot_o: f32,
+    /// Padded power-of-two rotation dimension.
+    pub padded_dim: usize,
+    /// Original dimension.
+    pub dim: usize,
+}
+
+/// Fast Walsh-Hadamard Randomized Binary Quantizer (RaBitQ).
+///
+/// Uses an O(D log D) deterministic randomized Hadamard orthogonal rotation before 1-bit
+/// quantization and stores exact `<o_bar, o>` correction factors for unbiased cosine / L2
+/// estimation at 32x compression.
+#[derive(Debug, Clone)]
+pub struct RaBitQQuantizer {
+    pub dim: usize,
+    pub padded_dim: usize,
+    /// Deterministic ±1 Rademacher diagonal signs for orthogonal randomization.
+    signs: Vec<f32>,
+}
+
+impl RaBitQQuantizer {
+    /// Create a deterministic RaBitQ quantizer for `dim`-dimensional embeddings.
+    pub fn new(dim: usize, seed: u64) -> Self {
+        let padded_dim = dim.max(1).next_power_of_two();
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut signs = Vec::with_capacity(padded_dim);
+        for _ in 0..padded_dim {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            signs.push(if (state & 1) == 0 { 1.0 } else { -1.0 });
+        }
+        Self {
+            dim,
+            padded_dim,
+            signs,
+        }
+    }
+
+    /// Apply normalized orthogonal Rademacher + Fast Walsh-Hadamard Transform in O(D log D).
+    pub fn rotate(&self, input: &[f32]) -> Vec<f32> {
+        let mut buf = vec![0.0f32; self.padded_dim];
+        let copy_len = input.len().min(self.padded_dim);
+        for i in 0..copy_len {
+            buf[i] = input[i] * self.signs[i];
+        }
+        let mut h = 1usize;
+        while h < self.padded_dim {
+            let mut i = 0;
+            while i < self.padded_dim {
+                for j in i..i + h {
+                    let x = buf[j];
+                    let y = buf[j + h];
+                    buf[j] = x + y;
+                    buf[j + h] = x - y;
+                }
+                i += h * 2;
+            }
+            h *= 2;
+        }
+        let inv_sqrt_d = 1.0 / (self.padded_dim as f32).sqrt();
+        for v in &mut buf {
+            *v *= inv_sqrt_d;
+        }
+        buf
+    }
+
+    /// Quantize a vector into a 32x-compressed `RaBitQVector` with exact error-correction factor.
+    pub fn quantize(&self, vector: &[f32]) -> RaBitQVector {
+        let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let rotated = self.rotate(vector);
+        let inv_norm = if norm > 1e-12 { 1.0 / norm } else { 0.0 };
+        let inv_sqrt_d = 1.0 / (self.padded_dim as f32).sqrt();
+
+        let num_words = self.padded_dim.div_ceil(64);
+        let mut bits = vec![0u64; num_words];
+        let mut o_bar_dot_o = 0.0f32;
+
+        for (i, &rv) in rotated.iter().enumerate() {
+            let o_i = rv * inv_norm;
+            let sign = if o_i >= 0.0 {
+                bits[i / 64] |= 1u64 << (i % 64);
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            o_bar_dot_o += (sign * inv_sqrt_d) * o_i;
+        }
+
+        RaBitQVector {
+            bits,
+            norm,
+            o_bar_dot_o: o_bar_dot_o.max(1e-6),
+            padded_dim: self.padded_dim,
+            dim: self.dim,
+        }
+    }
+
+    /// Pre-rotate and normalize a query vector once before scoring many `RaBitQVector`s.
+    pub fn prepare_query(&self, query: &[f32]) -> (Vec<f32>, f32) {
+        let q_norm = query.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut q_rot = self.rotate(query);
+        if q_norm > 1e-12 {
+            let inv = 1.0 / q_norm;
+            for v in &mut q_rot {
+                *v *= inv;
+            }
+        }
+        (q_rot, q_norm)
+    }
+
+    /// Unbiased asymmetric cosine similarity estimate between a prepared query and `RaBitQVector`.
+    #[inline]
+    pub fn estimate_cosine_similarity(&self, q_rot_unit: &[f32], target: &RaBitQVector) -> f32 {
+        let inv_sqrt_d = 1.0 / (target.padded_dim as f32).sqrt();
+        let mut dot_bar = 0.0f32;
+        for (i, &qv) in q_rot_unit.iter().enumerate().take(target.padded_dim) {
+            let bit = (target.bits[i / 64] >> (i % 64)) & 1;
+            if bit == 1 {
+                dot_bar += qv;
+            } else {
+                dot_bar -= qv;
+            }
+        }
+        ((dot_bar * inv_sqrt_d) / target.o_bar_dot_o).clamp(-1.0, 1.0)
+    }
+
+    /// Unbiased asymmetric cosine distance `1.0 - cosine_similarity` in `[0.0, 2.0]`.
+    #[inline]
+    pub fn estimate_cosine_distance(&self, q_rot_unit: &[f32], target: &RaBitQVector) -> f32 {
+        (1.0 - self.estimate_cosine_similarity(q_rot_unit, target)).clamp(0.0, 2.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

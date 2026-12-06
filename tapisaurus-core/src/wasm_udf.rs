@@ -552,6 +552,14 @@ impl WasmUdfRegistry {
             .push(action);
     }
 
+    /// Return `true` if `collection` has at least one registered WASM trigger.
+    pub fn has_triggers(&self, collection: &str) -> bool {
+        self.triggers
+            .read()
+            .get(collection)
+            .is_some_and(|v| !v.is_empty())
+    }
+
     /// Invoke a registered WASM UDF directly
     pub fn invoke_udf(
         &self,

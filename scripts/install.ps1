@@ -5,7 +5,7 @@
 #   irm https://raw.githubusercontent.com/tapiruslab/TapisaurusDB/main/scripts/install.ps1 | iex
 #
 # Optional environment variables:
-#   $env:TAPISAURUS_VERSION = "v0.2.0"        # Pin release tag (default: latest)
+#   $env:TAPISAURUS_VERSION = "v0.3.0"        # Pin release tag (default: latest)
 #   $env:TAPISAURUS_INSTALL_DIR = "C:\bin"    # Override install directory
 #   $env:TAPISAURUS_SKIP_VERIFY = "1"         # Skip SHA-256 check (not recommended)
 #

@@ -323,3 +323,108 @@ pub async fn graph_rag_query(
         }))),
     )
 }
+
+#[derive(Debug, Deserialize)]
+pub struct GraphAnalyticsRequest {
+    /// One of: `pagerank`, `ppr`, `louvain`, `shortest_path`, `dijkstra`, `components`, `triangles`, `k_core`
+    pub algorithm: String,
+    pub start: Option<String>,
+    pub target: Option<String>,
+    pub seeds: Option<Vec<String>>,
+    pub damping: Option<f32>,
+    pub iterations: Option<usize>,
+    pub invert_weight: Option<bool>,
+}
+
+/// `POST /v1/graph/analytics` — execute high-speed zero-JSON CSR graph algorithms.
+pub async fn graph_analytics(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<GraphAnalyticsRequest>,
+) -> impl IntoResponse {
+    let start_t = std::time::Instant::now();
+    let csr = {
+        let store = state.db.graph_store();
+        let g = store.read();
+        tapisaurus_graph::CsrGraph::from_graph_store(&g)
+    };
+
+    let result = match payload.algorithm.to_ascii_lowercase().as_str() {
+        "pagerank" => {
+            let ranks = csr.pagerank_fast(
+                payload.damping.unwrap_or(0.85),
+                payload.iterations.unwrap_or(20),
+            );
+            serde_json::json!({ "algorithm": "pagerank", "scores": ranks })
+        }
+        "ppr" | "personalized_pagerank" => {
+            let seeds = payload.seeds.unwrap_or_default();
+            let refs: Vec<&str> = seeds.iter().map(|s| s.as_str()).collect();
+            let ranks = csr.personalized_pagerank(
+                &refs,
+                payload.damping.unwrap_or(0.85),
+                payload.iterations.unwrap_or(20),
+            );
+            serde_json::json!({ "algorithm": "personalized_pagerank", "scores": ranks })
+        }
+        "louvain" => {
+            let comms = csr.louvain_communities(payload.iterations.unwrap_or(10));
+            serde_json::json!({ "algorithm": "louvain", "communities": comms })
+        }
+        "shortest_path" | "bidirectional_bfs" => {
+            let (Some(s), Some(t)) = (payload.start.as_deref(), payload.target.as_deref()) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::err(
+                        "'shortest_path' requires 'start' and 'target'",
+                    )),
+                );
+            };
+            let path = csr.shortest_path_bidirectional(s, t);
+            serde_json::json!({ "algorithm": "shortest_path_bidirectional", "path": path })
+        }
+        "dijkstra" | "sssp" => {
+            let (Some(s), Some(t)) = (payload.start.as_deref(), payload.target.as_deref()) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::err("'dijkstra' requires 'start' and 'target'")),
+                );
+            };
+            let res = csr.dijkstra_sssp(s, t, payload.invert_weight.unwrap_or(false));
+            serde_json::json!({ "algorithm": "dijkstra_sssp", "result": res })
+        }
+        "components" | "connected_components" => {
+            let comps = csr.connected_components();
+            serde_json::json!({
+                "algorithm": "connected_components",
+                "component_count": comps.len(),
+                "components": comps
+            })
+        }
+        "triangles" | "triangle_count" => {
+            let count = csr.triangle_count();
+            serde_json::json!({ "algorithm": "triangle_count", "triangles": count })
+        }
+        "k_core" => {
+            let cores = csr.k_core_numbers();
+            serde_json::json!({ "algorithm": "k_core", "core_numbers": cores })
+        }
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::err(format!(
+                    "Unsupported graph algorithm '{other}'. Use pagerank, ppr, louvain, shortest_path, dijkstra, components, triangles, or k_core"
+                ))),
+            );
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(serde_json::json!({
+            "csr_nodes": csr.node_count(),
+            "csr_edges": csr.edge_count(),
+            "elapsed_ms": start_t.elapsed().as_secs_f64() * 1000.0,
+            "output": result
+        }))),
+    )
+}

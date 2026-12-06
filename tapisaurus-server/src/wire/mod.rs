@@ -8,7 +8,9 @@ pub mod op_query;
 
 pub mod mysql;
 pub mod postgres;
+pub mod redis;
 
 pub use listener::{run_wire_server, run_wire_server_with_shutdown};
 pub use mysql::{run_mysql_server, run_mysql_server_with_shutdown};
 pub use postgres::{run_postgres_server, run_postgres_server_with_shutdown};
+pub use redis::{run_redis_server, run_redis_server_with_shutdown, RedisStore};

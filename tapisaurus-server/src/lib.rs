@@ -1,11 +1,12 @@
 //! # TapisaurusDB Server — High-Performance Multi-Protocol Server
 //!
-//! Provides 5 concurrent entry gateways:
+//! Provides 6 concurrent entry gateways:
 //! 1. **MongoDB Wire Protocol** (Port 27017) — drop-in replacement for MongoDB apps & tools.
 //! 2. **PostgreSQL Wire Protocol** (Port 5432) — drop-in compatibility for psql, DBeaver, TablePlus, Grafana, SQL ORMs.
 //! 3. **MySQL / MariaDB Wire Protocol** (Port 3306) — drop-in compatibility for MySQL CLI, PHP mysqli/PDO, Laravel Eloquent.
-//! 4. **gRPC & Protocol Buffers** (Port 50051) — ultra-low latency IPC for microservices & streaming AI vectors.
-//! 5. **REST / HTTP & WebSocket Change Streams** (Port 27018) — for web clients, microservices, and reactive subscriptions.
+//! 4. **Redis RESP2/RESP3 Wire Protocol** (Port 6379) — drop-in cache, strings, TTL, hashes, lists, sorted sets (`redis-cli`, `ioredis`, `redis-py`).
+//! 5. **gRPC & Protocol Buffers** (Port 50051) — ultra-low latency IPC for microservices & streaming AI vectors.
+//! 6. **REST / HTTP & WebSocket Change Streams** (Port 27018) — for web clients, microservices, and reactive subscriptions.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +22,8 @@ pub use api::{create_router, middleware::AppState, BackupScheduleConfig};
 pub use grpc::{run_grpc_server, run_grpc_server_with_shutdown};
 pub use wire::{
     run_mysql_server, run_mysql_server_with_shutdown, run_postgres_server,
-    run_postgres_server_with_shutdown, run_wire_server, run_wire_server_with_shutdown,
+    run_postgres_server_with_shutdown, run_redis_server, run_redis_server_with_shutdown,
+    run_wire_server, run_wire_server_with_shutdown, RedisStore,
 };
 
 /// Initialise shared server state (DatabaseContext, AuthManager, UserStore, GeoReplication).
@@ -256,6 +258,24 @@ pub async fn run_multi_protocol_server(
             tracing::error!("gRPC server error: {e}");
         }
     });
+
+    // 6. Spawn native Redis RESP2/RESP3 Wire Gateway (Port 6379) with graceful drain
+    let redis_enabled = std::env::var("TAPISAURUS_REDIS_ENABLED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if redis_enabled {
+        let redis_addr =
+            std::env::var("TAPISAURUS_REDIS_ADDR").unwrap_or_else(|_| "0.0.0.0:6379".to_string());
+        let db_for_redis = db.clone();
+        let rx_redis = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            if let Err(e) =
+                run_redis_server_with_shutdown(&redis_addr, db_for_redis, rx_redis).await
+            {
+                tracing::warn!("Redis RESP3 wire listener unavailable on {redis_addr}: {e}");
+            }
+        });
+    }
 
     // 5. Background Raft Consensus Daemon: drive heartbeat timeouts & leader elections
     api::cluster::spawn_raft_tick_daemon(db.raft(), shutdown_tx.subscribe());

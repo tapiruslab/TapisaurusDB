@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapisaurus"
-version = "0.2.0"
+version = "0.3.0"
 description = "Official Python SDK for TapisaurusDB — The AI-Native Universal Multi-Model Database Engine"
 authors = [
     { name = "Ahmad Faiz", email = "faiz@tapirusdb.com" }

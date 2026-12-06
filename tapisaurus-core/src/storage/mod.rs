@@ -21,12 +21,15 @@
 //! - Fast reads (cached, indexed, like PostgreSQL)
 
 pub mod arc_cache;
+pub mod codecs;
 pub mod columnar;
 pub mod compaction;
 pub mod engine;
 pub mod hyper_columnar;
 pub mod io_engine;
 pub mod memtable;
+pub mod spatial;
 pub mod sstable;
 pub mod tiered;
+pub mod timeseries;
 pub mod wal;
