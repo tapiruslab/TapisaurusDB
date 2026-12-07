@@ -59,12 +59,73 @@ pub fn extract_tenant_context(headers: &HeaderMap, role: Role) -> Option<TenantC
         .get("x-tenant-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))?;
     let username = headers
         .get("x-user")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("api_user");
     Some(TenantContext::new(tenant_id, username, role))
+}
+
+/// Resolved tenant isolation scope for a read request against `collection`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantReadScope {
+    AllowAll,
+    FilterTenant { field: String, tenant_id: String },
+    DenyAll,
+}
+
+/// Resolves server-side Row-Level Security read scope from `X-Tenant-Id`, active `RlsPolicy`, and caller role.
+/// When an explicit `X-Tenant-Id` (non-`"all"`) header is supplied, strict tenant filtering is always
+/// applied even if the caller holds `Role::Admin`.
+pub fn resolve_tenant_read_scope(
+    state: &Arc<AppState>,
+    collection: &str,
+    headers: &HeaderMap,
+    caller_role: Role,
+) -> TenantReadScope {
+    let explicit_tenant = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let policy = rls_for_db(&state.db).get_policy(collection);
+
+    if let Some(tid) = explicit_tenant {
+        let field = policy
+            .map(|p| p.tenant_field)
+            .unwrap_or_else(|| "department".to_string());
+        return TenantReadScope::FilterTenant {
+            field,
+            tenant_id: tid.to_string(),
+        };
+    }
+
+    if let Some(p) = policy {
+        if p.enforce_on_read {
+            if p.admin_bypass && caller_role == Role::Admin {
+                return TenantReadScope::AllowAll;
+            }
+            return TenantReadScope::DenyAll;
+        }
+    }
+
+    TenantReadScope::AllowAll
+}
+
+/// Evaluates whether a `Document` belongs to `tenant_id` under `field`.
+pub fn doc_matches_tenant(
+    doc: &tapisaurus_core::document::model::Document,
+    field: &str,
+    tenant_id: &str,
+) -> bool {
+    if let Some(val) = doc.get(field).and_then(|v| v.as_str()) {
+        return val == tenant_id;
+    }
+    if field == "department" {
+        return doc.get("tenant_id").and_then(|v| v.as_str()) == Some(tenant_id);
+    }
+    false
 }
 
 #[derive(Debug, Deserialize)]

@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Extension, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -378,6 +378,9 @@ pub struct BitemporalQueryRequest {
 pub struct BitemporalQueryResponse {
     pub collection: String,
     pub count: usize,
+    pub rls_enforced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_scope: Option<String>,
     pub versions: Vec<tapisaurus_core::BitemporalVersion>,
 }
 
@@ -385,6 +388,8 @@ pub struct BitemporalQueryResponse {
 pub async fn bitemporal_query(
     State(state): State<Arc<AppState>>,
     Path(collection): Path<String>,
+    headers: HeaderMap,
+    caller: Option<Extension<super::AuthenticatedUser>>,
     Json(req): Json<BitemporalQueryRequest>,
 ) -> impl IntoResponse {
     let sys_pred = match req.system_time {
@@ -412,16 +417,46 @@ pub async fn bitemporal_query(
         None => None,
     };
 
-    let versions = state
+    let caller_role = caller
+        .map(|c| c.0.role)
+        .unwrap_or(tapisaurus_security::Role::ReadOnly);
+    let scope = super::admin_security::resolve_tenant_read_scope(
+        &state,
+        &collection,
+        &headers,
+        caller_role,
+    );
+
+    let mut versions = state
         .db
         .bitemporal()
         .query(&collection, sys_pred, valid_pred);
+
+    let (rls_enforced, tenant_scope) = match scope {
+        super::admin_security::TenantReadScope::AllowAll => (false, None),
+        super::admin_security::TenantReadScope::DenyAll => {
+            versions.clear();
+            (true, None)
+        }
+        super::admin_security::TenantReadScope::FilterTenant {
+            ref field,
+            ref tenant_id,
+        } => {
+            versions.retain(|v| {
+                super::admin_security::doc_matches_tenant(&v.document, field, tenant_id)
+            });
+            (true, Some(tenant_id.clone()))
+        }
+    };
+
     let count = versions.len();
     (
         StatusCode::OK,
         Json(ApiResponse::ok(BitemporalQueryResponse {
             collection,
             count,
+            rls_enforced,
+            tenant_scope,
             versions,
         })),
     )
@@ -431,13 +466,44 @@ pub async fn bitemporal_query(
 pub async fn bitemporal_history(
     State(state): State<Arc<AppState>>,
     Path((collection, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    caller: Option<Extension<super::AuthenticatedUser>>,
 ) -> impl IntoResponse {
-    let versions = state.db.bitemporal().history(&collection, &id);
+    let caller_role = caller
+        .map(|c| c.0.role)
+        .unwrap_or(tapisaurus_security::Role::ReadOnly);
+    let scope = super::admin_security::resolve_tenant_read_scope(
+        &state,
+        &collection,
+        &headers,
+        caller_role,
+    );
+
+    let mut versions = state.db.bitemporal().history(&collection, &id);
+    let (rls_enforced, tenant_scope) = match scope {
+        super::admin_security::TenantReadScope::AllowAll => (false, None),
+        super::admin_security::TenantReadScope::DenyAll => {
+            versions.clear();
+            (true, None)
+        }
+        super::admin_security::TenantReadScope::FilterTenant {
+            ref field,
+            ref tenant_id,
+        } => {
+            versions.retain(|v| {
+                super::admin_security::doc_matches_tenant(&v.document, field, tenant_id)
+            });
+            (true, Some(tenant_id.clone()))
+        }
+    };
+
     (
         StatusCode::OK,
         Json(ApiResponse::ok(serde_json::json!({
             "collection": collection,
             "id": id,
+            "rls_enforced": rls_enforced,
+            "tenant_scope": tenant_scope,
             "version_count": versions.len(),
             "versions": versions,
         }))),

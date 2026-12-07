@@ -1,8 +1,8 @@
 //! Knowledge Graph REST API handlers supporting vertices, edges, BFS traversal, and shortest path.
 
 use axum::{
-    extract::{Json, Path, Query, State},
-    http::StatusCode,
+    extract::{Extension, Json, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use serde::Deserialize;
@@ -235,6 +235,22 @@ pub struct GraphRagRequest {
     pub max_hops: Option<usize>,
     pub relation: Option<String>,
     pub alpha: Option<f32>,
+    pub collection: Option<String>,
+    pub tenant_field: Option<String>,
+}
+
+fn is_graph_vertex_allowed(v: &Vertex, field: &str, tenant_id: &str) -> bool {
+    let v_tenant = v
+        .properties
+        .get(field)
+        .or_else(|| v.properties.get("department"))
+        .or_else(|| v.properties.get("tenant_id"))
+        .and_then(|val| val.as_str());
+    if v.id.starts_with("doc:") {
+        v_tenant == Some(tenant_id)
+    } else {
+        v_tenant == Some(tenant_id) || v_tenant == Some("shared")
+    }
 }
 
 /// POST /v1/graph/rag — Single-pass Vector-Seeded CSR GraphRAG retrieval.
@@ -242,14 +258,60 @@ pub struct GraphRagRequest {
 /// and hybrid similarity + topology scoring in one zero-network roundtrip.
 pub async fn graph_rag_query(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<super::AuthenticatedUser>>,
     Json(payload): Json<GraphRagRequest>,
 ) -> impl IntoResponse {
     let top_seeds = payload.top_seeds.unwrap_or(3).max(1);
     let max_hops = payload.max_hops.unwrap_or(2);
     let alpha = payload.alpha.unwrap_or(0.65).clamp(0.0, 1.0);
 
-    let seeds = match state.db.vector_indexes().get(&payload.index_name) {
-        Some(idx_lock) => idx_lock.read().search(&payload.query_vector, top_seeds),
+    let caller_role = caller
+        .map(|c| c.0.role)
+        .unwrap_or(tapisaurus_security::Role::ReadOnly);
+    let scope = if let Some(ref col) = payload.collection {
+        super::admin_security::resolve_tenant_read_scope(&state, col, &headers, caller_role)
+    } else {
+        let explicit_tenant = headers
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        match explicit_tenant {
+            Some(tid) => super::admin_security::TenantReadScope::FilterTenant {
+                field: payload
+                    .tenant_field
+                    .clone()
+                    .unwrap_or_else(|| "department".to_string()),
+                tenant_id: tid.to_string(),
+            },
+            None => super::admin_security::TenantReadScope::AllowAll,
+        }
+    };
+
+    if matches!(scope, super::admin_security::TenantReadScope::DenyAll) {
+        return (
+            StatusCode::OK,
+            Json(ApiResponse::ok(serde_json::json!({
+                "index_name": payload.index_name,
+                "csr_nodes": 0,
+                "csr_edges": 0,
+                "seed_count": 0,
+                "rls_enforced": true,
+                "tenant_scope": serde_json::Value::Null,
+                "nodes": Vec::<serde_json::Value>::new(),
+                "prompt_context": "### RLS Access Denied\n",
+            }))),
+        );
+    }
+
+    let oversample = match scope {
+        super::admin_security::TenantReadScope::FilterTenant { .. } => (top_seeds * 32).max(128),
+        _ => top_seeds,
+    };
+
+    let raw_seeds = match state.db.vector_indexes().get(&payload.index_name) {
+        Some(idx_lock) => idx_lock.read().search(&payload.query_vector, oversample),
         None => {
             return (
                 StatusCode::NOT_FOUND,
@@ -265,6 +327,22 @@ pub async fn graph_rag_query(
     let graph = store.read();
     let csr = tapisaurus_graph::CsrGraph::from_graph_store(&graph);
 
+    let seeds: Vec<_> = match scope {
+        super::admin_security::TenantReadScope::FilterTenant {
+            ref field,
+            ref tenant_id,
+        } => raw_seeds
+            .into_iter()
+            .filter(|s| {
+                graph
+                    .get_vertex(&s.id)
+                    .is_some_and(|v| is_graph_vertex_allowed(v, field, tenant_id))
+            })
+            .take(top_seeds)
+            .collect(),
+        _ => raw_seeds,
+    };
+
     let mut best_scores: std::collections::HashMap<String, (f32, usize, f32)> =
         std::collections::HashMap::new();
 
@@ -272,6 +350,18 @@ pub async fn graph_rag_query(
         let seed_sim = (1.0 - seed.distance).clamp(0.0, 1.0);
         let hops = csr.k_hop_bfs_fast(&seed.id, max_hops, payload.relation.as_deref());
         for (vid, depth) in hops {
+            if let super::admin_security::TenantReadScope::FilterTenant {
+                ref field,
+                ref tenant_id,
+            } = scope
+            {
+                let allowed = graph
+                    .get_vertex(&vid)
+                    .is_some_and(|v| is_graph_vertex_allowed(v, field, tenant_id));
+                if !allowed {
+                    continue;
+                }
+            }
             let topo_score = 1.0 / (1.0 + depth as f32);
             let hybrid = alpha * seed_sim + (1.0 - alpha) * topo_score;
             best_scores
@@ -311,6 +401,14 @@ pub async fn graph_rag_query(
         }
     }
 
+    let (rls_enforced, tenant_scope) = match scope {
+        super::admin_security::TenantReadScope::FilterTenant { tenant_id, .. } => {
+            (true, Some(tenant_id))
+        }
+        super::admin_security::TenantReadScope::DenyAll => (true, None),
+        super::admin_security::TenantReadScope::AllowAll => (false, None),
+    };
+
     (
         StatusCode::OK,
         Json(ApiResponse::ok(serde_json::json!({
@@ -318,6 +416,8 @@ pub async fn graph_rag_query(
             "csr_nodes": csr.node_count(),
             "csr_edges": csr.edge_count(),
             "seed_count": seeds.len(),
+            "rls_enforced": rls_enforced,
+            "tenant_scope": tenant_scope,
             "nodes": nodes_json,
             "prompt_context": markdown,
         }))),
